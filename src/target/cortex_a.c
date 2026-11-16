@@ -1199,22 +1199,46 @@ static int cortex_a_step(struct target *target, int current, target_addr_t addre
 
 	retval = cortex_a_resume(target, 1, address, 0, 0);
 	if (retval != ERROR_OK)
-		return retval;
+		goto out;
 
 	int64_t then = timeval_ms();
 	while (target->state != TARGET_HALTED) {
 		retval = cortex_a_poll(target);
 		if (retval != ERROR_OK)
-			return retval;
+			goto out;
 		if (target->state == TARGET_HALTED)
 			break;
 		if (timeval_ms() > then + 1000) {
 			LOG_ERROR("timeout waiting for target halt");
-			return ERROR_FAIL;
+			retval = ERROR_FAIL;
+			goto out;
 		}
 	}
 
+out:
+	/*
+	 * The step breakpoint occupies one of the comparators the front end
+	 * hands out, so it has to be given back however this returns. A step
+	 * that does not arrive, which is what a target sitting in a tight loop
+	 * or waiting on something external looks like, would otherwise retire
+	 * a comparator for the life of the process, and the breakpoint the
+	 * caller unset to make room is still unset.
+	 */
 	cortex_a_unset_breakpoint(target, &stepbreakpoint);
+
+	if (retval != ERROR_OK) {
+		/*
+		 * A step that did not arrive leaves the core running, and a
+		 * software breakpoint cannot be written back into a running
+		 * core's memory. Say so, since the front end still lists it.
+		 */
+		if (breakpoint && cortex_a_set_breakpoint(target, breakpoint, 0) != ERROR_OK)
+			LOG_TARGET_WARNING(target, "breakpoint at " TARGET_ADDR_FMT
+				" could not be re-armed after the failed step and is not active",
+				breakpoint->address);
+
+		return retval;
+	}
 
 	/* Re-enable interrupts if they were disabled */
 	if (cortex_a->isrmasking_mode == CORTEX_A_ISRMASK_ON) {
@@ -1252,6 +1276,31 @@ static int cortex_a_restore_context(struct target *target, bool bpwp)
  */
 
 /* Setup hardware Breakpoint Register Pair */
+/*
+ * Gives back a comparator whose programming failed part of the way, so the
+ * pair can be handed out again. BCR is cleared first so that a pair written
+ * as far as its value register cannot match. If that write fails too, the
+ * pair may still be armed, so it stays marked used rather than be handed to
+ * a breakpoint that would share it.
+ */
+static void cortex_a_release_brp(struct target *target, int brp_i)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct armv7a_common *armv7a = &cortex_a->armv7a_common;
+	struct cortex_a_brp *brp = &cortex_a->brp_list[brp_i];
+
+	if (cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+			+ CPUDBG_BCR_BASE + 4 * brp->brpn, 0) != ERROR_OK) {
+		LOG_TARGET_WARNING(target, "breakpoint register pair %d could not be "
+			"cleared and stays reserved", brp_i);
+		return;
+	}
+
+	brp->used = false;
+	brp->value = 0;
+	brp->control = 0;
+}
+
 static int cortex_a_set_breakpoint(struct target *target,
 	struct breakpoint *breakpoint, uint8_t matchmode)
 {
@@ -1269,7 +1318,7 @@ static int cortex_a_set_breakpoint(struct target *target,
 	}
 
 	if (breakpoint->type == BKPT_HARD) {
-		while (brp_list[brp_i].used && (brp_i < cortex_a->brp_num))
+		while ((brp_i < cortex_a->brp_num) && brp_list[brp_i].used)
 			brp_i++;
 		if (brp_i >= cortex_a->brp_num) {
 			LOG_ERROR("ERROR Can not find free Breakpoint Register Pair");
@@ -1287,13 +1336,15 @@ static int cortex_a_set_breakpoint(struct target *target,
 		retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
 				+ CPUDBG_BVR_BASE + 4 * brp_list[brp_i].brpn,
 				brp_list[brp_i].value);
-		if (retval != ERROR_OK)
+		if (retval == ERROR_OK)
+			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+					+ CPUDBG_BCR_BASE + 4 * brp_list[brp_i].brpn,
+					brp_list[brp_i].control);
+		if (retval != ERROR_OK) {
+			cortex_a_release_brp(target, brp_i);
+			breakpoint->is_set = false;
 			return retval;
-		retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-				+ CPUDBG_BCR_BASE + 4 * brp_list[brp_i].brpn,
-				brp_list[brp_i].control);
-		if (retval != ERROR_OK)
-			return retval;
+		}
 		LOG_DEBUG("brp %i control 0x%0" PRIx32 " value 0x%0" PRIx32, brp_i,
 			brp_list[brp_i].control,
 			brp_list[brp_i].value);
@@ -1362,8 +1413,8 @@ static int cortex_a_set_context_breakpoint(struct target *target,
 		return retval;
 	}
 	/*check available context BRPs*/
-	while ((brp_list[brp_i].used ||
-		(brp_list[brp_i].type != BRP_CONTEXT)) && (brp_i < cortex_a->brp_num))
+	while ((brp_i < cortex_a->brp_num) && (brp_list[brp_i].used ||
+		(brp_list[brp_i].type != BRP_CONTEXT)))
 		brp_i++;
 
 	if (brp_i >= cortex_a->brp_num) {
@@ -1381,13 +1432,15 @@ static int cortex_a_set_context_breakpoint(struct target *target,
 	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
 			+ CPUDBG_BVR_BASE + 4 * brp_list[brp_i].brpn,
 			brp_list[brp_i].value);
-	if (retval != ERROR_OK)
+	if (retval == ERROR_OK)
+		retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+				+ CPUDBG_BCR_BASE + 4 * brp_list[brp_i].brpn,
+				brp_list[brp_i].control);
+	if (retval != ERROR_OK) {
+		cortex_a_release_brp(target, brp_i);
+		breakpoint->is_set = false;
 		return retval;
-	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-			+ CPUDBG_BCR_BASE + 4 * brp_list[brp_i].brpn,
-			brp_list[brp_i].control);
-	if (retval != ERROR_OK)
-		return retval;
+	}
 	LOG_DEBUG("brp %i control 0x%0" PRIx32 " value 0x%0" PRIx32, brp_i,
 		brp_list[brp_i].control,
 		brp_list[brp_i].value);
@@ -1414,8 +1467,8 @@ static int cortex_a_set_hybrid_breakpoint(struct target *target, struct breakpoi
 		return retval;
 	}
 	/*check available context BRPs*/
-	while ((brp_list[brp_1].used ||
-		(brp_list[brp_1].type != BRP_CONTEXT)) && (brp_1 < cortex_a->brp_num))
+	while ((brp_1 < cortex_a->brp_num) && (brp_list[brp_1].used ||
+		(brp_list[brp_1].type != BRP_CONTEXT)))
 		brp_1++;
 
 	LOG_DEBUG("brp(CTX) found num: %d", brp_1);
@@ -1424,8 +1477,8 @@ static int cortex_a_set_hybrid_breakpoint(struct target *target, struct breakpoi
 		return ERROR_FAIL;
 	}
 
-	while ((brp_list[brp_2].used ||
-		(brp_list[brp_2].type != BRP_NORMAL)) && (brp_2 < cortex_a->brp_num))
+	while ((brp_2 < cortex_a->brp_num) && (brp_list[brp_2].used ||
+		(brp_list[brp_2].type != BRP_NORMAL)))
 		brp_2++;
 
 	LOG_DEBUG("brp(IVA) found num: %d", brp_2);
@@ -1447,13 +1500,15 @@ static int cortex_a_set_hybrid_breakpoint(struct target *target, struct breakpoi
 	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
 			+ CPUDBG_BVR_BASE + 4 * brp_list[brp_1].brpn,
 			brp_list[brp_1].value);
-	if (retval != ERROR_OK)
+	if (retval == ERROR_OK)
+		retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+				+ CPUDBG_BCR_BASE + 4 * brp_list[brp_1].brpn,
+				brp_list[brp_1].control);
+	if (retval != ERROR_OK) {
+		cortex_a_release_brp(target, brp_1);
+		breakpoint->is_set = false;
 		return retval;
-	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-			+ CPUDBG_BCR_BASE + 4 * brp_list[brp_1].brpn,
-			brp_list[brp_1].control);
-	if (retval != ERROR_OK)
-		return retval;
+	}
 
 	control_iva = ((iva_machmode & 0x7) << 20)
 		| (brp_1 << 16)
@@ -1465,13 +1520,16 @@ static int cortex_a_set_hybrid_breakpoint(struct target *target, struct breakpoi
 	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
 			+ CPUDBG_BVR_BASE + 4 * brp_list[brp_2].brpn,
 			brp_list[brp_2].value);
-	if (retval != ERROR_OK)
+	if (retval == ERROR_OK)
+		retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+				+ CPUDBG_BCR_BASE + 4 * brp_list[brp_2].brpn,
+				brp_list[brp_2].control);
+	if (retval != ERROR_OK) {
+		cortex_a_release_brp(target, brp_2);
+		cortex_a_release_brp(target, brp_1);
+		breakpoint->is_set = false;
 		return retval;
-	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-			+ CPUDBG_BCR_BASE + 4 * brp_list[brp_2].brpn,
-			brp_list[brp_2].control);
-	if (retval != ERROR_OK)
-		return retval;
+	}
 
 	return ERROR_OK;
 }
@@ -1592,52 +1650,70 @@ static int cortex_a_unset_breakpoint(struct target *target, struct breakpoint *b
 	return ERROR_OK;
 }
 
+/*
+ * Comparators a hardware breakpoint holds while it is set. A hybrid one
+ * matches an address and a context ID together, so it links two, as
+ * cortex_a_set_hybrid_breakpoint() does. unset tells it apart by the same
+ * test.
+ */
+static int cortex_a_brps_needed(const struct breakpoint *breakpoint)
+{
+	return (breakpoint->address != 0 && breakpoint->asid != 0) ? 2 : 1;
+}
+
 static int cortex_a_add_breakpoint(struct target *target,
 	struct breakpoint *breakpoint)
 {
 	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	int retval;
 
 	if ((breakpoint->type == BKPT_HARD) && (cortex_a->brp_num_available < 1)) {
 		LOG_INFO("no hardware breakpoint available");
 		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 	}
 
-	if (breakpoint->type == BKPT_HARD)
+	retval = cortex_a_set_breakpoint(target, breakpoint, 0x00);	/* Exact match */
+	if ((retval == ERROR_OK) && (breakpoint->type == BKPT_HARD))
 		cortex_a->brp_num_available--;
 
-	return cortex_a_set_breakpoint(target, breakpoint, 0x00);	/* Exact match */
+	return retval;
 }
 
 static int cortex_a_add_context_breakpoint(struct target *target,
 	struct breakpoint *breakpoint)
 {
 	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	int retval;
 
 	if ((breakpoint->type == BKPT_HARD) && (cortex_a->brp_num_available < 1)) {
 		LOG_INFO("no hardware breakpoint available");
 		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 	}
 
-	if (breakpoint->type == BKPT_HARD)
+	retval = cortex_a_set_context_breakpoint(target, breakpoint, 0x02);	/* asid match */
+	if ((retval == ERROR_OK) && (breakpoint->type == BKPT_HARD))
 		cortex_a->brp_num_available--;
 
-	return cortex_a_set_context_breakpoint(target, breakpoint, 0x02);	/* asid match */
+	return retval;
 }
 
 static int cortex_a_add_hybrid_breakpoint(struct target *target,
 	struct breakpoint *breakpoint)
 {
 	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	int retval;
 
-	if ((breakpoint->type == BKPT_HARD) && (cortex_a->brp_num_available < 1)) {
+	if ((breakpoint->type == BKPT_HARD) &&
+		(cortex_a->brp_num_available < cortex_a_brps_needed(breakpoint))) {
 		LOG_INFO("no hardware breakpoint available");
 		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 	}
 
-	if (breakpoint->type == BKPT_HARD)
-		cortex_a->brp_num_available--;
+	retval = cortex_a_set_hybrid_breakpoint(target, breakpoint);
+	if ((retval == ERROR_OK) && (breakpoint->type == BKPT_HARD))
+		cortex_a->brp_num_available -= cortex_a_brps_needed(breakpoint);
 
-	return cortex_a_set_hybrid_breakpoint(target, breakpoint);	/* ??? */
+	return retval;
 }
 
 
@@ -1656,7 +1732,7 @@ static int cortex_a_remove_breakpoint(struct target *target, struct breakpoint *
 	if (breakpoint->is_set) {
 		cortex_a_unset_breakpoint(target, breakpoint);
 		if (breakpoint->type == BKPT_HARD)
-			cortex_a->brp_num_available++;
+			cortex_a->brp_num_available += cortex_a_brps_needed(breakpoint);
 	}
 
 
