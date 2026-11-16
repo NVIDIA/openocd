@@ -310,7 +310,9 @@ AS_IF([test "x$enable_cswp" != "xno"], [
     ])
     CSWP_CFLAGS="-I$enable_cswp/include"
     AC_SUBST(CSWP_CFLAGS)
-    CSWP_SO_LIBS="$enable_cswp/lib/libcdebug_client.so $enable_cswp/lib/libcstrace_client.so"
+    # libplat_usb_if is a runtime dependency of both clients, which find it as
+    # a sibling via their $ORIGIN runpath, so it has to ship with them.
+    CSWP_SO_LIBS="$enable_cswp/lib/libcdebug_client.so $enable_cswp/lib/libcstrace_client.so $enable_cswp/lib/libplat_usb_if.so"
     AC_SUBST(CSWP_SO_LIBS)
   ])
 ])

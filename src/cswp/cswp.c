@@ -15,11 +15,20 @@
 #include "config.h"
 #endif
 
+#include <errno.h>
+#include <limits.h>
+
+#include <stdatomic.h>
+#include <unistd.h>
+
 #include <helper/log.h>
 #include <helper/command.h>
 #include <helper/list.h>
+#include <helper/time_support.h>
 #include <helper/types.h>
 #include <helper/binarybuffer.h>
+#include <server/server.h>
+#include <target/target.h>
 #include <transport/transport.h>
 #include "cswp.h"
 #include <cswp_types.h>
@@ -97,6 +106,76 @@ typedef struct {
 } cswp_device_t;
 
 static char *cswp_library_path = NULL;
+static char *cstrace_library_path = NULL;
+
+#define CSTRACE_PATH_MAX 1024
+
+/*
+ * Trace forwarding buffer.
+ *
+ * The trace client delivers captured buffers on its own capture thread, but
+ * only the OpenOCD main loop may touch a struct connection.  The two are
+ * bridged by this ring: the capture thread is the sole producer and the main
+ * loop the sole consumer, so the indices need no lock.  They are free-running
+ * counters masked into the buffer, which requires a power-of-two capacity.
+ *
+ * A consumer that stops reading fills the ring, which stalls the capture
+ * thread and applies backpressure all the way back to the ETR.  That is the
+ * intended behaviour; CSTRACE_STREAM_STALL_MS only exists so a consumer that
+ * died without resetting its connection surfaces as an error rather than
+ * wedging the capture forever.
+ */
+#define CSTRACE_STREAM_CAPACITY		(8U * 1024U * 1024U)
+#define CSTRACE_STREAM_DRAIN_MS		10U
+#define CSTRACE_STREAM_STALL_MS		10000U
+#define CSTRACE_STREAM_POLL_US		1000U
+#define CSTRACE_STREAM_WRITE_MAX	65536
+/* Bound one drain so a slow consumer cannot starve the rest of the main loop. */
+#define CSTRACE_STREAM_DRAIN_MAX	(4U * 1024U * 1024U)
+#define CSTRACE_STREAM_DRAIN_BUDGET_MS	100U
+/* How long a stop waits for the trace buffer to report that it has emptied. */
+#define CSTRACE_FLUSH_TIMEOUT_MS	10000U
+#define CSTRACE_FLUSH_POLL_US		1000U
+
+typedef struct {
+	char *port;			/* Listen port; NULL when not serving */
+	uint8_t *buffer;
+	atomic_size_t head;		/* Advanced by the capture thread */
+	atomic_size_t tail;		/* Advanced by the main loop */
+	atomic_bool consumer_ready;	/* Capture thread's view of `consumer` */
+	struct connection *consumer;	/* Main loop only */
+	bool draining;			/* Drain timer callback is registered */
+	uint64_t forwarded;
+} cstrace_stream_t;
+
+/**
+ * Streaming trace client.  start()/stop() cover the whole session: start
+ * implicitly connects/attaches, stop flushes/halts/detaches.
+ *
+ * The client can write a capture to a local file or hand the buffers back
+ * here; it has no network destination of its own, so OpenOCD stays the only
+ * component deciding whether trace leaves the machine.
+ */
+typedef struct {
+	void *lib_handle;
+	void *client;
+	struct {
+		void *(*create)(const char *, const char *);
+		void (*destroy)(void *);
+		int (*connect)(void *);
+		int (*disconnect)(void *);
+		int (*set_output)(void *, const char *);
+		int (*set_sink)(void *, int (*)(const void *, size_t, void *), void *);
+		int (*start)(void *, int);
+		int (*stop)(void *, int);
+		int (*flush)(void *, int);
+		int (*flush_complete)(void *, int, int *);
+		int (*get_status)(void *, int *, int *, int *, uint64_t *, char *, size_t);
+		const char *(*get_last_error)(void *);
+	} api;
+	/* Owned by the OpenOCD service once listening; NULL when not serving. */
+	cstrace_stream_t *stream;
+} cstrace_client_t;
 
 /**
  * ------------------------------------------------------------------------
@@ -143,6 +222,14 @@ typedef struct cswp_conn {
 	} api;
 	size_t num_devices;
 	cswp_device_t *devices;
+
+	/*
+	 * Streaming trace shares this connection's transport configuration and
+	 * lifetime.  It is a separate client library today, but it targets the
+	 * same probe, so it belongs to the connection rather than sitting
+	 * alongside it as independent global state.
+	 */
+	cstrace_client_t cstrace;
 } cswp_conn_t;
 
 /**
@@ -155,6 +242,555 @@ typedef struct {
 } cswp_conn_entry_t;
 
 static LIST_HEAD(cswp_connections);
+
+/*
+ * Streaming trace targets the same probe as the synchronous debug client, so
+ * it attaches to the USB connection rather than being configured separately.
+ */
+static cswp_conn_t *
+cstrace_find_transport(void)
+{
+	cswp_conn_entry_t *entry;
+	list_for_each_entry(entry, &cswp_connections, list) {
+		cswp_conn_t *conn = entry->conn;
+		if (conn && conn->conn_params.type && conn->conn_params.cfg_str &&
+				strcmp(conn->conn_params.type, "usb") == 0)
+			return conn;
+	}
+	return NULL;
+}
+
+static const char *
+cstrace_last_error(cswp_conn_t *conn)
+{
+	if (conn && conn->cstrace.client && conn->cstrace.api.get_last_error) {
+		const char *error =
+			conn->cstrace.api.get_last_error(conn->cstrace.client);
+		if (error && error[0])
+			return error;
+	}
+	return "streaming trace operation failed";
+}
+
+static void
+cstrace_close_client(cswp_conn_t *conn)
+{
+	if (!conn)
+		return;
+	if (conn->cstrace.client) {
+		if (conn->cstrace.api.disconnect)
+			conn->cstrace.api.disconnect(conn->cstrace.client);
+		if (conn->cstrace.api.destroy)
+			conn->cstrace.api.destroy(conn->cstrace.client);
+		conn->cstrace.client = NULL;
+	}
+	if (conn->cstrace.lib_handle) {
+		dlclose(conn->cstrace.lib_handle);
+		conn->cstrace.lib_handle = NULL;
+	}
+	memset(&conn->cstrace.api, 0, sizeof(conn->cstrace.api));
+}
+
+static int
+cstrace_load_client(cswp_conn_t *conn)
+{
+	if (conn->cstrace.client)
+		return ERROR_OK;
+	if (!cstrace_library_path) {
+		LOG_ERROR("Set the streaming trace library with 'cswp cstrace_lib <path>' first.");
+		return ERROR_FAIL;
+	}
+
+	conn->cstrace.lib_handle = dlopen(cstrace_library_path, RTLD_LAZY);
+	if (!conn->cstrace.lib_handle) {
+		LOG_ERROR("Failed to load streaming trace library '%s': %s",
+			  cstrace_library_path, dlerror());
+		return ERROR_FAIL;
+	}
+
+	dlerror();
+	void *lib = conn->cstrace.lib_handle;
+	conn->cstrace.api.create = dlsym(lib, "cstrace_create_c");
+	conn->cstrace.api.destroy = dlsym(lib, "cstrace_delete_c");
+	conn->cstrace.api.connect = dlsym(lib, "cstrace_connect_c");
+	conn->cstrace.api.disconnect = dlsym(lib, "cstrace_disconnect_c");
+	conn->cstrace.api.set_output = dlsym(lib, "cstrace_set_output_c");
+	conn->cstrace.api.set_sink = dlsym(lib, "cstrace_set_sink_c");
+	conn->cstrace.api.start = dlsym(lib, "cstrace_start_c");
+	conn->cstrace.api.stop = dlsym(lib, "cstrace_stop_c");
+	conn->cstrace.api.flush = dlsym(lib, "cstrace_flush_c");
+	conn->cstrace.api.flush_complete = dlsym(lib, "cstrace_flush_complete_c");
+	conn->cstrace.api.get_status = dlsym(lib, "cstrace_get_status_c");
+	conn->cstrace.api.get_last_error = dlsym(lib, "cstrace_get_last_error_c");
+
+	if (!conn->cstrace.api.create || !conn->cstrace.api.destroy ||
+			!conn->cstrace.api.connect || !conn->cstrace.api.disconnect ||
+			!conn->cstrace.api.set_output || !conn->cstrace.api.set_sink ||
+			!conn->cstrace.api.start || !conn->cstrace.api.stop ||
+			!conn->cstrace.api.flush || !conn->cstrace.api.flush_complete ||
+			!conn->cstrace.api.get_status ||
+			!conn->cstrace.api.get_last_error) {
+		LOG_ERROR("Streaming trace library is missing required C wrapper symbols.");
+		cstrace_close_client(conn);
+		return ERROR_FAIL;
+	}
+
+	conn->cstrace.client = conn->cstrace.api.create(
+		conn->conn_params.type, conn->conn_params.cfg_str);
+	if (!conn->cstrace.client) {
+		LOG_ERROR("Failed to create streaming trace client.");
+		cstrace_close_client(conn);
+		return ERROR_FAIL;
+	}
+	if (conn->cstrace.api.connect(conn->cstrace.client) != 0) {
+		LOG_ERROR("Failed to connect streaming trace client: %s",
+			  cstrace_last_error(conn));
+		cstrace_close_client(conn);
+		return ERROR_FAIL;
+	}
+
+	LOG_INFO("Streaming trace client connected.");
+	return ERROR_OK;
+}
+
+static int
+cstrace_parse_sink(const char *text, int *sink)
+{
+	char *end;
+	errno = 0;
+	long value = strtol(text, &end, 0);
+	if (errno || !text[0] || *end || value < 0 || value > INT_MAX)
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	*sink = (int)value;
+	return ERROR_OK;
+}
+
+static int
+cstrace_command_error(struct command_invocation *cmd, cswp_conn_t *conn,
+		      const char *message)
+{
+	command_print(cmd, "error: %s: %s", message, cstrace_last_error(conn));
+	/*
+	 * Keep the monitor transport successful so GDB receives the detailed
+	 * textual error.  gdbscripts/openocd.py converts the "error:" response to
+	 * gdb.GdbError.
+	 */
+	return ERROR_OK;
+}
+
+/**
+ * -------------------------------------------------------------------------
+ * Streaming trace server
+ *
+ * Forwards a capture to a TCP consumer that connects to OpenOCD.  Having
+ * OpenOCD own the listening socket keeps the trace client free of network
+ * code, and means the consumer always dials in, which works unchanged when
+ * OpenOCD sits behind NAT.
+ * -------------------------------------------------------------------------
+ */
+
+/* Runs on the trace client's capture thread. */
+static int
+cstrace_stream_write(const void *data, size_t length, void *user_data)
+{
+	cstrace_stream_t *stream = user_data;
+	const uint8_t *cursor = data;
+	unsigned stalled_us = 0;
+
+	while (length != 0) {
+		if (!atomic_load(&stream->consumer_ready))
+			return -1;
+
+		const size_t head = atomic_load_explicit(&stream->head,
+							 memory_order_relaxed);
+		const size_t tail = atomic_load_explicit(&stream->tail,
+							 memory_order_acquire);
+		const size_t space = CSTRACE_STREAM_CAPACITY - (head - tail);
+
+		if (space == 0) {
+			if (stalled_us >= CSTRACE_STREAM_STALL_MS * 1000U)
+				return -1;
+			usleep(CSTRACE_STREAM_POLL_US);
+			stalled_us += CSTRACE_STREAM_POLL_US;
+			continue;
+		}
+		stalled_us = 0;
+
+		const size_t offset = head & (CSTRACE_STREAM_CAPACITY - 1);
+		const size_t contiguous = CSTRACE_STREAM_CAPACITY - offset;
+		size_t chunk = length < space ? length : space;
+		if (chunk > contiguous)
+			chunk = contiguous;
+
+		memcpy(stream->buffer + offset, cursor, chunk);
+		atomic_store_explicit(&stream->head, head + chunk,
+				      memory_order_release);
+		cursor += chunk;
+		length -= chunk;
+	}
+	return 0;
+}
+
+/*
+ * Runs on the OpenOCD main loop, the only thread allowed to write a connection.
+ *
+ * The consumer socket is non-blocking, so a consumer that stops reading shows
+ * up as EAGAIN rather than parking this thread inside write().  Nothing is lost
+ * by returning early: the ring keeps the data and the next tick resumes where
+ * this one stopped, and once the ring fills the producer stalls, which is the
+ * backpressure the design wants.
+ */
+static int
+cstrace_stream_drain(void *priv)
+{
+	cstrace_stream_t *stream = priv;
+	size_t drained = 0;
+	const int64_t deadline = timeval_ms() + CSTRACE_STREAM_DRAIN_BUDGET_MS;
+
+	/*
+	 * consumer_ready also clears when a write fails, which keeps this from
+	 * retrying and re-reporting a dead consumer on every tick until OpenOCD
+	 * notices the socket and closes the connection.
+	 */
+	while (stream->consumer && atomic_load(&stream->consumer_ready) &&
+	       drained < CSTRACE_STREAM_DRAIN_MAX) {
+		const size_t tail = atomic_load_explicit(&stream->tail,
+							 memory_order_relaxed);
+		const size_t head = atomic_load_explicit(&stream->head,
+							 memory_order_acquire);
+		const size_t level = head - tail;
+		if (level == 0)
+			break;
+
+		const size_t offset = tail & (CSTRACE_STREAM_CAPACITY - 1);
+		const size_t contiguous = CSTRACE_STREAM_CAPACITY - offset;
+		size_t chunk = level < contiguous ? level : contiguous;
+		if (chunk > CSTRACE_STREAM_WRITE_MAX)
+			chunk = CSTRACE_STREAM_WRITE_MAX;
+
+		errno = 0;
+		const int written = connection_write(stream->consumer,
+						     stream->buffer + offset,
+						     (int)chunk);
+		if (written <= 0) {
+			if (written < 0 &&
+			    (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+				break;
+			LOG_ERROR("cstrace: trace consumer is no longer readable");
+			atomic_store(&stream->consumer_ready, false);
+			break;
+		}
+
+		atomic_store_explicit(&stream->tail, tail + (size_t)written,
+				      memory_order_release);
+		stream->forwarded += (uint64_t)written;
+		drained += (size_t)written;
+
+		/*
+		 * Bound the tick by time as well as by bytes: the byte budget
+		 * alone says nothing about how long the socket took to accept
+		 * them, and everything else the main loop drives is waiting.
+		 */
+		if (timeval_ms() >= deadline)
+			break;
+	}
+	return ERROR_OK;
+}
+
+static int
+cstrace_stream_new_connection(struct connection *connection)
+{
+	cstrace_stream_t *stream = connection->service->priv;
+
+	/*
+	 * Discard anything a previous consumer left behind.  Safe to do here
+	 * because no producer is running: the capture thread stops as soon as
+	 * consumer_ready clears, which happened when that consumer went away.
+	 */
+	atomic_store(&stream->tail, atomic_load(&stream->head));
+	stream->consumer = connection;
+	atomic_store(&stream->consumer_ready, true);
+
+	/*
+	 * accept() does not inherit the listening socket's non-blocking flag,
+	 * and cstrace_stream_drain() relies on it to stay off the main loop.
+	 */
+	if (connection->service->type == CONNECTION_TCP)
+		socket_nonblock(connection->fd);
+
+	if (!stream->draining) {
+		if (target_register_timer_callback(cstrace_stream_drain,
+						   CSTRACE_STREAM_DRAIN_MS,
+						   TARGET_TIMER_TYPE_PERIODIC,
+						   stream) != ERROR_OK) {
+			stream->consumer = NULL;
+			atomic_store(&stream->consumer_ready, false);
+			return ERROR_FAIL;
+		}
+		stream->draining = true;
+	}
+
+	LOG_INFO("cstrace: trace consumer connected on port %s", stream->port);
+	return ERROR_OK;
+}
+
+static int
+cstrace_stream_connection_closed(struct connection *connection)
+{
+	cstrace_stream_t *stream = connection->service->priv;
+
+	atomic_store(&stream->consumer_ready, false);
+	stream->consumer = NULL;
+	if (stream->draining) {
+		target_unregister_timer_callback(cstrace_stream_drain, stream);
+		stream->draining = false;
+	}
+
+	LOG_INFO("cstrace: trace consumer disconnected after %" PRIu64 " bytes",
+		 stream->forwarded);
+	return ERROR_OK;
+}
+
+/*
+ * The consumer only reads.  Anything arriving here is either a protocol error
+ * or the peer closing, and both end the connection.
+ */
+static int
+cstrace_stream_input(struct connection *connection)
+{
+	uint8_t discard[256];
+	const int bytes_read = connection_read(connection, discard, sizeof(discard));
+
+	if (bytes_read > 0)
+		LOG_WARNING("cstrace: ignoring %d bytes sent by the trace consumer",
+			    bytes_read);
+	return ERROR_SERVER_REMOTE_CLOSED;
+}
+
+static const struct service_driver cstrace_stream_service_driver = {
+	.name = "cstrace",
+	.new_connection_during_keep_alive_handler = NULL,
+	.new_connection_handler = cstrace_stream_new_connection,
+	.input_handler = cstrace_stream_input,
+	.connection_closed_handler = cstrace_stream_connection_closed,
+	.keep_client_alive_handler = NULL,
+};
+
+/*
+ * The stream is heap allocated and handed to add_service() as its private
+ * data, because remove_service() frees a service's private data for us.
+ */
+static int
+cstrace_stream_start(cswp_conn_t *conn, const char *port)
+{
+	if (conn->cstrace.stream) {
+		LOG_ERROR("Trace server is already listening on port %s.",
+			  conn->cstrace.stream->port);
+		return ERROR_FAIL;
+	}
+
+	cstrace_stream_t *stream = calloc(1, sizeof(*stream));
+	if (!stream) {
+		LOG_ERROR("Failed to allocate the trace server state.");
+		return ERROR_FAIL;
+	}
+	stream->buffer = malloc(CSTRACE_STREAM_CAPACITY);
+	stream->port = strdup(port);
+	if (!stream->buffer || !stream->port) {
+		LOG_ERROR("Failed to allocate the trace forwarding buffer.");
+		free(stream->port);
+		free(stream->buffer);
+		free(stream);
+		return ERROR_FAIL;
+	}
+
+	/*
+	 * A single consumer at a time: the ring has one reader, and splitting a
+	 * trace stream across consumers would produce two unusable halves.
+	 */
+	if (add_service(&cstrace_stream_service_driver, port, 1, stream) != ERROR_OK) {
+		LOG_ERROR("Failed to listen for trace consumers on port %s.", port);
+		free(stream->port);
+		free(stream->buffer);
+		free(stream);
+		return ERROR_FAIL;
+	}
+
+	conn->cstrace.stream = stream;
+	return ERROR_OK;
+}
+
+/*
+ * Push out everything the ring holds, for the points where the capture has
+ * ended and the consumer is entitled to the whole of it before the command
+ * returns or the ring is freed.  A single drain is not enough now that the
+ * consumer socket is non-blocking: a would-block leaves data behind that only
+ * a later pass can send.  Bounded, so a consumer that has stopped reading
+ * cannot hold up teardown.
+ */
+static void
+cstrace_stream_drain_all(cstrace_stream_t *stream)
+{
+	const int64_t deadline = timeval_ms() + CSTRACE_STREAM_STALL_MS;
+
+	if (!stream)
+		return;
+
+	while (stream->consumer && atomic_load(&stream->consumer_ready)) {
+		cstrace_stream_drain(stream);
+
+		const size_t pending = atomic_load(&stream->head) -
+				       atomic_load(&stream->tail);
+		if (pending == 0)
+			return;
+		if (timeval_ms() >= deadline) {
+			LOG_WARNING("cstrace: trace consumer left %zu bytes of the capture unread",
+				    pending);
+			return;
+		}
+		keep_alive();
+		usleep(CSTRACE_STREAM_POLL_US);
+	}
+}
+
+/*
+ * Empty the trace buffer before halting a capture.
+ *
+ * The flush has to be driven from here rather than left to the client's stop():
+ * the bytes it produces arrive on the capture thread, which can only make room
+ * for them as this loop forwards what the ring already holds.  A client-side
+ * wait would block this thread, the ring would fill, and the flush would stall
+ * the very capture it is waiting on until it timed out, losing the tail of the
+ * trace.  Draining and polling together keeps the data moving, and keep_alive()
+ * stops a long flush from looking like a hung main loop to GDB.
+ */
+static void
+cstrace_flush_capture(cswp_conn_t *conn, int sink)
+{
+	int running_sink;
+	int attached;
+	int running;
+	uint64_t bytes;
+	char output_path[CSTRACE_PATH_MAX];
+
+	/* Nothing to empty, and asking anyway would only log a spurious failure. */
+	if (conn->cstrace.api.get_status(conn->cstrace.client, &running_sink,
+					 &attached, &running, &bytes, output_path,
+					 sizeof(output_path)) != 0 ||
+	    !running || running_sink != sink)
+		return;
+
+	if (conn->cstrace.api.flush(conn->cstrace.client, sink) != 0) {
+		LOG_WARNING("cstrace: cannot flush sink %d: %s", sink,
+			    cstrace_last_error(conn));
+		return;
+	}
+
+	const int64_t deadline = timeval_ms() + CSTRACE_FLUSH_TIMEOUT_MS;
+	for (;;) {
+		int complete = 0;
+		const int retval = conn->cstrace.api.flush_complete(
+			conn->cstrace.client, sink, &complete);
+
+		if (conn->cstrace.stream)
+			cstrace_stream_drain(conn->cstrace.stream);
+
+		if (retval != 0) {
+			LOG_WARNING("cstrace: flush of sink %d failed: %s", sink,
+				    cstrace_last_error(conn));
+			return;
+		}
+		if (complete)
+			return;
+		if (timeval_ms() >= deadline) {
+			LOG_WARNING("cstrace: sink %d did not empty within %u ms; the tail of the capture may be missing",
+				    sink, CSTRACE_FLUSH_TIMEOUT_MS);
+			return;
+		}
+		keep_alive();
+		usleep(CSTRACE_FLUSH_POLL_US);
+	}
+}
+
+/*
+ * A running -stream capture holds `stream` as its sink callback argument, so
+ * it has to be halted before the stream can be freed.  Doing it here rather
+ * than in the caller covers every route to a stop: the "server off" command,
+ * closing the connection, and clearing a server left behind by a session that
+ * did not tear down.  api.stop() joins the capture thread before it returns,
+ * on the failing path too, so once it has been called no callback can still be
+ * in flight and the stream is safe to free.
+ */
+static void
+cstrace_stream_stop_capture(cswp_conn_t *conn)
+{
+	int sink;
+	int attached;
+	int running;
+	uint64_t bytes;
+	char output_path[CSTRACE_PATH_MAX];
+
+	if (!conn->cstrace.client || !conn->cstrace.api.get_status ||
+	    !conn->cstrace.api.stop)
+		return;
+	if (conn->cstrace.api.get_status(conn->cstrace.client, &sink, &attached,
+					 &running, &bytes, output_path,
+					 sizeof(output_path)) != 0)
+		return;
+	if (!running)
+		return;
+
+	LOG_INFO("cstrace: stopping the capture on sink %d to close the trace server",
+		 sink);
+	cstrace_flush_capture(conn, sink);
+	if (conn->cstrace.api.stop(conn->cstrace.client, sink) != 0) {
+		LOG_ERROR("cstrace: cannot stop sink %d: %s", sink,
+			  cstrace_last_error(conn));
+		return;
+	}
+	/* Hand the consumer the tail of the capture while the ring still exists. */
+	cstrace_stream_drain_all(conn->cstrace.stream);
+}
+
+static void
+cstrace_stream_stop(cswp_conn_t *conn)
+{
+	cstrace_stream_t *stream = conn->cstrace.stream;
+
+	if (!stream)
+		return;
+
+	cstrace_stream_stop_capture(conn);
+
+	/*
+	 * The client holds `stream` as the argument it passes back to
+	 * cstrace_stream_write().  Take that away before freeing it, or a later
+	 * capture started without an explicit destination would inherit the sink
+	 * and hand buffers to freed memory.
+	 */
+	if (conn->cstrace.client && conn->cstrace.api.set_sink &&
+	    conn->cstrace.api.set_sink(conn->cstrace.client, NULL, NULL) != 0)
+		LOG_ERROR("cstrace: cannot detach the trace forwarder from the client: %s",
+			  cstrace_last_error(conn));
+
+	atomic_store(&stream->consumer_ready, false);
+	if (stream->draining) {
+		target_unregister_timer_callback(cstrace_stream_drain, stream);
+		stream->draining = false;
+	}
+
+	/*
+	 * remove_service() disconnects any consumer and then frees `stream`, so
+	 * hold on to what still needs freeing and drop our reference first.
+	 */
+	char *port = stream->port;
+	uint8_t *buffer = stream->buffer;
+
+	conn->cstrace.stream = NULL;
+	remove_service("cstrace", port);
+	free(port);
+	free(buffer);
+}
 
 
 /**
@@ -1066,6 +1702,14 @@ cswp_close_connection(cswp_conn_t* conn) {
 		return ERROR_FAIL;
 	}
 
+	/*
+	 * Stop the stream first, while the client is still loaded: that halts a
+	 * capture still running on it and pushes the tail to the consumer before
+	 * the ring goes away.
+	 */
+	cstrace_stream_stop(conn);
+	cstrace_close_client(conn);
+
 	if (cswp_is_enabled(conn)) {
 		LOG_DEBUG("Disable active CSWP connection...");
 		int retval = cswp_disable(conn);
@@ -1127,6 +1771,8 @@ cswp_cleanup_all(void) {
 	}
 	if (cswp_library_path != NULL)
 		free(cswp_library_path);
+	if (cstrace_library_path != NULL)
+		free(cstrace_library_path);
 	LOG_DEBUG("Shutting down CSWP: done.");
 	return ERROR_OK;
 }
@@ -1310,6 +1956,229 @@ COMMAND_HANDLER(handle_cswp_status_command) {
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(handle_cswp_cstrace_lib_command)
+{
+	if (CMD_ARGC > 1) {
+		command_print(CMD, "error: usage: cswp cstrace_lib [<path>]");
+		return ERROR_OK;
+	}
+	if (CMD_ARGC == 0) {
+		command_print(CMD, "%s", cstrace_library_path ?
+			      cstrace_library_path : "No streaming trace library set.");
+		return ERROR_OK;
+	}
+	cswp_conn_t *conn = cstrace_find_transport();
+	if (conn && conn->cstrace.client) {
+		command_print(CMD, "error: stop streaming trace before changing its library");
+		return ERROR_OK;
+	}
+
+	free(cstrace_library_path);
+	cstrace_library_path = strdup(CMD_ARGV[0]);
+	if (!cstrace_library_path)
+		return ERROR_FAIL;
+	command_print(CMD, "cstrace library: %s", cstrace_library_path);
+	return ERROR_OK;
+}
+
+/*
+ * Resolve the connection that owns streaming trace and make sure its client is
+ * loaded.  Prints the reason and returns NULL when that is not possible.
+ */
+static cswp_conn_t *
+cstrace_command_conn(struct command_invocation *cmd)
+{
+	cswp_conn_t *conn = cstrace_find_transport();
+
+	if (!conn) {
+		command_print(cmd,
+			      "error: create a USB CSWP connection before using streaming trace");
+		return NULL;
+	}
+	if (cstrace_load_client(conn) != ERROR_OK) {
+		command_print(cmd, "error: cannot initialize streaming trace");
+		return NULL;
+	}
+	return conn;
+}
+
+COMMAND_HANDLER(handle_cswp_cstrace_server_command)
+{
+	if (CMD_ARGC != 1) {
+		command_print(CMD, "error: usage: cswp cstrace server <port>|off");
+		return ERROR_OK;
+	}
+
+	cswp_conn_t *conn = cstrace_find_transport();
+	if (!conn) {
+		command_print(CMD,
+			      "error: create a USB CSWP connection before using streaming trace");
+		return ERROR_OK;
+	}
+
+	if (strcmp(CMD_ARGV[0], "off") == 0) {
+		cstrace_stream_stop(conn);
+		command_print(CMD, "cstrace server stopped");
+		return ERROR_OK;
+	}
+
+	if (cstrace_stream_start(conn, CMD_ARGV[0]) != ERROR_OK) {
+		command_print(CMD, "error: cannot start the trace server");
+		return ERROR_OK;
+	}
+	command_print(CMD, "cstrace server listening on port %s",
+		      conn->cstrace.stream->port);
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(handle_cswp_cstrace_start_command)
+{
+	int sink;
+	const bool stream_requested = CMD_ARGC == 2 &&
+				      strcmp(CMD_ARGV[1], "-stream") == 0;
+
+	if ((CMD_ARGC != 1 && CMD_ARGC != 2) ||
+			cstrace_parse_sink(CMD_ARGV[0], &sink) != ERROR_OK) {
+		command_print(CMD,
+			      "error: usage: cswp cstrace start <sink_id> [-stream|<output_file>]");
+		return ERROR_OK;
+	}
+
+	cswp_conn_t *conn = cstrace_command_conn(CMD);
+	if (!conn)
+		return ERROR_OK;
+	cstrace_stream_t *stream = conn->cstrace.stream;
+
+	if (stream_requested) {
+		if (!stream) {
+			command_print(CMD,
+				      "error: start the trace server with 'cswp cstrace server <port>' first");
+			return ERROR_OK;
+		}
+		if (!stream->consumer) {
+			command_print(CMD,
+				      "error: no trace consumer is connected on port %s",
+				      stream->port);
+			return ERROR_OK;
+		}
+		if (conn->cstrace.api.set_sink(conn->cstrace.client,
+					       cstrace_stream_write, stream) != 0)
+			return cstrace_command_error(CMD, conn, "cannot set trace output");
+	} else if (CMD_ARGC == 2 &&
+			conn->cstrace.api.set_output(conn->cstrace.client, CMD_ARGV[1]) != 0) {
+		return cstrace_command_error(CMD, conn, "cannot set trace output");
+	}
+
+	if (conn->cstrace.api.start(conn->cstrace.client, sink) != 0)
+		return cstrace_command_error(CMD, conn, "cannot start trace sink");
+	command_print(CMD, "cstrace sink %d started", sink);
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(handle_cswp_cstrace_stop_command)
+{
+	int sink;
+	if (CMD_ARGC != 1 || cstrace_parse_sink(CMD_ARGV[0], &sink) != ERROR_OK) {
+		command_print(CMD, "error: usage: cswp cstrace stop <sink_id>");
+		return ERROR_OK;
+	}
+
+	cswp_conn_t *conn = cstrace_command_conn(CMD);
+	if (!conn)
+		return ERROR_OK;
+
+	cstrace_flush_capture(conn, sink);
+	if (conn->cstrace.api.stop(conn->cstrace.client, sink) != 0)
+		return cstrace_command_error(CMD, conn, "cannot stop trace sink");
+
+	/*
+	 * The capture thread has finished, so whatever it left in the ring is
+	 * the tail of the capture.  Push it out now rather than waiting for the
+	 * next drain tick, so the consumer has everything by the time this
+	 * command returns.
+	 */
+	cstrace_stream_drain_all(conn->cstrace.stream);
+
+	command_print(CMD, "cstrace sink %d stopped (%s)", sink,
+		      "capture output closed");
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(handle_cswp_cstrace_status_command)
+{
+	int requested_sink;
+	if (CMD_ARGC != 1 ||
+			cstrace_parse_sink(CMD_ARGV[0], &requested_sink) != ERROR_OK) {
+		command_print(CMD, "error: usage: cswp cstrace status <sink_id>");
+		return ERROR_OK;
+	}
+
+	cswp_conn_t *conn = cstrace_command_conn(CMD);
+	if (!conn)
+		return ERROR_OK;
+
+	int sink;
+	int attached;
+	int running;
+	uint64_t bytes;
+	char output_path[CSTRACE_PATH_MAX];
+	if (conn->cstrace.api.get_status(conn->cstrace.client, &sink, &attached,
+					 &running, &bytes, output_path,
+					 sizeof(output_path)) != 0)
+		return cstrace_command_error(CMD, conn,
+					     "cannot read streaming trace status");
+
+	command_print(CMD,
+		      "cstrace sink %d: %s, %s, bytes=%" PRIu64 ", output=%s",
+		      requested_sink,
+		      attached && sink == requested_sink ? "attached" : "detached",
+		      running && sink == requested_sink ? "running" : "stopped",
+		      bytes, output_path);
+
+	const cstrace_stream_t *stream = conn->cstrace.stream;
+	command_print(CMD, "cstrace server: %s, consumer=%s, forwarded=%" PRIu64,
+		      stream ? stream->port : "off",
+		      stream && stream->consumer ? "connected" : "none",
+		      stream ? stream->forwarded : 0);
+	return ERROR_OK;
+}
+
+static const struct command_registration cswp_cstrace_subcommands[] = {
+	{
+		.name = "server",
+		.handler = handle_cswp_cstrace_server_command,
+		.mode = COMMAND_ANY,
+		.help = "Listen for a trace consumer on <port>, or 'off' to stop "
+			"listening. A capture started with -stream is forwarded to "
+			"the connected consumer",
+		.usage = "<port>|off",
+	},
+	{
+		.name = "start",
+		.handler = handle_cswp_cstrace_start_command,
+		.mode = COMMAND_ANY,
+		.help = "Start streaming trace capture (connects and attaches the sink). "
+			"The destination is a local file, or -stream to forward the "
+			"capture to the consumer connected to the trace server",
+		.usage = "<sink_id> [-stream|<output_file>]",
+	},
+	{
+		.name = "stop",
+		.handler = handle_cswp_cstrace_stop_command,
+		.mode = COMMAND_ANY,
+		.help = "Flush, stop, and detach a streaming trace sink",
+		.usage = "<sink_id>",
+	},
+	{
+		.name = "status",
+		.handler = handle_cswp_cstrace_status_command,
+		.mode = COMMAND_ANY,
+		.help = "Show streaming trace capture status",
+		.usage = "<sink_id>",
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
 static const struct command_registration cswp_subcommands[] = {
 	{
 		.name = "new",
@@ -1339,6 +2208,20 @@ static const struct command_registration cswp_subcommands[] = {
 		.mode		= COMMAND_CONFIG,
 		.help		= "Display or set the path to the CSWP client library",
 		.usage	 = "[ <path> ]",
+	},
+	{
+		.name = "cstrace_lib",
+		.handler = handle_cswp_cstrace_lib_command,
+		.mode = COMMAND_ANY,
+		.help = "Display or set the path to libcstrace_client",
+		.usage = "[<path>]",
+	},
+	{
+		.name = "cstrace",
+		.mode = COMMAND_ANY,
+		.help = "CoreSight streaming trace commands",
+		.usage = "",
+		.chain = cswp_cstrace_subcommands,
 	},
 	COMMAND_REGISTRATION_DONE
 };
