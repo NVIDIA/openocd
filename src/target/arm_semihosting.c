@@ -67,6 +67,27 @@ static int arm_semihosting_resume(struct target *target, int *retval)
 	return 1;
 }
 
+/*
+ * Puts the core back after a trap that reached this check without being a
+ * semihosting call. Enabling semihosting on ARMv7-A/R arms a vector catch on
+ * every SVC, so firmware that uses SVC for its own purposes arrives here
+ * constantly. Reporting those as halts strands the target: nothing asked for
+ * the halt, so nothing resumes it, and the debugger sees a stop it cannot
+ * explain.
+ *
+ * Only the vector catch is answered this way. A breakpoint the user put on the
+ * SVC vector reports DBG_REASON_BREAKPOINT and stays theirs.
+ */
+static int arm_semihosting_pass_through(struct target *target, int *retval)
+{
+	if (target->debug_reason != DBG_REASON_EXC_CATCH)
+		return 0;
+
+	LOG_DEBUG("semihosting: SVC was not a semihosting call, resuming");
+
+	return arm_semihosting_resume(target, retval);
+}
+
 static int post_result(struct target *target)
 {
 	struct arm *arm = target_to_arm(target);
@@ -241,10 +262,10 @@ int arm_semihosting(struct target *target, int *retval)
 
 			/* SVC 0xab */
 			if (insn != 0xDFAB)
-				return 0;
+				return arm_semihosting_pass_through(target, retval);
 		} else if (spsr & (1 << 24)) {
 			/* was in Jazelle mode */
-			return 0;
+			return arm_semihosting_pass_through(target, retval);
 		} else {
 			/* was in ARM mode */
 			uint8_t insn_buf[4];
@@ -257,7 +278,7 @@ int arm_semihosting(struct target *target, int *retval)
 
 			/* SVC 0x123456 */
 			if (insn != 0xEF123456)
-				return 0;
+				return arm_semihosting_pass_through(target, retval);
 		}
 	} else if (is_armv7m(target_to_armv7m(target))) {
 		uint16_t insn;
