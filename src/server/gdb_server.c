@@ -3030,12 +3030,23 @@ static bool gdb_handle_vcont_packet(struct connection *connection, const char *p
 		retval = target_resume(target, 1, 0, 0, 0);
 		if (retval == ERROR_TARGET_NOT_HALTED)
 			LOG_INFO("target %s was not halted when resume was requested", target_name(target));
-
-		/* poll target in an attempt to make its internal state consistent */
-		if (retval != ERROR_OK) {
+		else if (retval != ERROR_OK) {
+			/* Target state at this point is a mess, halt it again. */
+			LOG_WARNING("target %s failed to resume properly, stopping it again.",
+									target_name(target));
+			/* poll target in an attempt to make its internal state consistent */
 			retval = target_poll(target);
 			if (retval != ERROR_OK)
-				LOG_DEBUG("error polling target %s after failed resume", target_name(target));
+				LOG_WARNING("error polling target %s after failed resume", target_name(target));
+			retval = target_halt(target);
+			if (retval != ERROR_OK)
+				LOG_ERROR("Target %s could not be halted after a failed resume attempt,"
+									" the target state is inconsistent.", target_name(target));
+			/* Tell GDB we stopped, send SIGINT because other messages result in
+			 * a vCont packet with a 'C' command which is not supported by OpenOCD.
+			 */
+			gdb_put_packet(connection, "S02", 3);
+			return true;
 		}
 
 		/*
