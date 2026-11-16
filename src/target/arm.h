@@ -213,12 +213,6 @@ struct arm {
 
 	int (*setup_semihosting)(struct target *target, int enable);
 
-	/** Which trap a semihosting call is expected to arrive through. */
-	enum arm_semihosting_trap semihosting_trap;
-
-	/** setup_semihosting() can arm a vector other than SVC. */
-	bool semihosting_trap_selectable;
-
 	/** Backpointer to the target. */
 	struct target *target;
 
@@ -255,6 +249,19 @@ struct arm {
 
 	/* AP this processor is connected to */
 	struct mem_ap *debug_ap;
+
+	/*
+	 * The semihosting trap fields are last on purpose. This structure is
+	 * embedded in the per-architecture ones, so anything inserted earlier
+	 * moves every field after it, and an object file built against an
+	 * older copy of this header would then disagree about where they live.
+	 */
+
+	/** Which trap a semihosting call is expected to arrive through. */
+	enum arm_semihosting_trap semihosting_trap;
+
+	/** setup_semihosting() can arm a vector other than SVC. */
+	bool semihosting_trap_selectable;
 };
 
 /** Convert target handle to generic ARM target state handle. */
