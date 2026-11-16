@@ -1093,7 +1093,7 @@ static int gdb_new_connection(struct connection *connection)
 	 * register callback to be informed about target events */
 	target_register_event_callback(gdb_target_callback_event_handler, connection);
 
-	log_add_callback(gdb_log_callback, connection);
+	log_add_callback(gdb_log_callback, connection, LOG_LVL_USER);
 
 	return ERROR_OK;
 }
@@ -2792,20 +2792,12 @@ static int gdb_query_packet(struct connection *connection,
 
 			struct command_context *old_context = Jim_GetAssocData(interp, "context");
 			Jim_DeleteAssocData(interp, "context");
-			int retval = Jim_SetAssocData(interp, "context", NULL, cmd_ctx);
-			if (retval == JIM_OK) {
-				retval = Jim_EvalObj(interp, Jim_NewStringObj(interp, cmd, -1));
-				Jim_DeleteAssocData(interp, "context");
-			}
-			int inner_retval = Jim_SetAssocData(interp, "context", NULL, old_context);
-			if (retval == JIM_OK)
-				retval = inner_retval;
-
-			cmd_ctx->current_target_override = saved_target_override;
-
-			current_gdb_connection = NULL;
-			target_call_timer_callbacks_now();
-			gdb_connection->output_flag = GDB_OUTPUT_NO;
+			Jim_SetAssocData(interp, "context", NULL, cmd_ctx);
+			int retval = Jim_EvalObj(interp, Jim_NewStringObj(interp, cmd, -1));
+			/* Retrieve the result into cretmsg now because what we want to return
+			 * to GDB's Rcmd packet is the actual response, not any output from
+			 * callbacks or previous context (which can also erase/corrupt the
+			 * result. */
 			free(cmd);
 			if (retval == JIM_RETURN)
 				retval = interp->returnCode;
@@ -2818,6 +2810,14 @@ static int gdb_query_packet(struct connection *connection,
 			} else {
 				retmsg = strdup(cretmsg);
 			}
+			/* Restore context */
+			Jim_DeleteAssocData(interp, "context");
+			Jim_SetAssocData(interp, "context", NULL, old_context);
+			cmd_ctx->current_target_override = saved_target_override;
+
+			current_gdb_connection = NULL;
+			target_call_timer_callbacks_now();
+			gdb_connection->output_flag = GDB_OUTPUT_NO;
 			if (!retmsg)
 				return ERROR_GDB_BUFFER_TOO_SMALL;
 

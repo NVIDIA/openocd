@@ -82,11 +82,12 @@ typedef void (*log_callback_fn)(void *priv, const char *file, unsigned line,
 
 struct log_callback {
 	log_callback_fn fn;
+	enum log_levels maxlevel;
 	void *priv;
 	struct log_callback *next;
 };
 
-int log_add_callback(log_callback_fn fn, void *priv);
+int log_add_callback(log_callback_fn fn, void *priv, enum log_levels level);
 int log_remove_callback(log_callback_fn fn, void *priv);
 
 char *alloc_vprintf(const char *fmt, va_list ap);

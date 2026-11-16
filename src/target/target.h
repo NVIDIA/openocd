@@ -457,6 +457,12 @@ static inline void target_set_examined(struct target *target)
 	target->retry_examine = false;
 }
 
+/** Clears the @c examined flag for the given target. */
+static inline void target_clear_examined(struct target *target)
+{
+	target->examined = false;
+}
+
 /**
  * Add the @a breakpoint for @a target.
  *
