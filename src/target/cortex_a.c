@@ -2876,6 +2876,10 @@ static int cortex_a_target_request_data(struct target *target, uint32_t size,
 	return ERROR_OK;
 }
 
+/* Words drained from one target per timer tick: bounds the batch so a
+ * continuously writing target cannot monopolise the polling callback. */
+#define DBGMSG_DRAIN_BUDGET	4096U
+
 static int cortex_a_handle_target_request(void *priv)
 {
 	struct target *target = priv;
@@ -2893,19 +2897,26 @@ static int cortex_a_handle_target_request(void *priv)
 		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 				armv7a->debug_base + CPUDBG_DSCR, &dscr);
 
-		/* check if we have data */
-		int64_t then = timeval_ms();
-		while ((dscr & DSCR_DTR_TX_FULL) && (retval == ERROR_OK)) {
+		/*
+		 * Drain what the target has queued. A target that waits for the
+		 * host before each write keeps the channel full for as long as it
+		 * has output, so a still-full channel says nothing about whether
+		 * that target is stuck, and failing here would put the error text
+		 * into the stream being carried. Bound the batch instead, so one
+		 * chatty target cannot monopolise this callback, and let the next
+		 * tick resume where this one stopped.
+		 */
+		unsigned int budget = DBGMSG_DRAIN_BUDGET;
+
+		while ((dscr & DSCR_DTR_TX_FULL) && (retval == ERROR_OK)
+				&& (budget > 0)) {
+			budget--;
 			retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 					armv7a->debug_base + CPUDBG_DTRTX, &request);
 			if (retval == ERROR_OK) {
 				target_request(target, request);
 				retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 						armv7a->debug_base + CPUDBG_DSCR, &dscr);
-			}
-			if (timeval_ms() > then + 1000) {
-				LOG_ERROR("Timeout waiting for dtr tx full");
-				return ERROR_FAIL;
 			}
 		}
 	}
