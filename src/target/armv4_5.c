@@ -21,6 +21,7 @@
 #include "arm.h"
 #include "armv4_5.h"
 #include "arm_jtag.h"
+#include "target_type.h"
 #include "breakpoints.h"
 #include "arm_disassembler.h"
 #include <helper/binarybuffer.h>
@@ -604,27 +605,18 @@ static int armv4_5_set_core_reg(struct reg *reg, uint8_t *buf)
 		return ERROR_TARGET_NOT_HALTED;
 	}
 
-	/* Except for CPSR, the "reg" command exposes a writeback model
-	 * for the register cache.
-	 */
+	/* Writes are cached until the target context is restored. CPSR also
+	 * updates host-side bank selection for subsequent debugger accesses. */
 	if (reg == armv4_5_target->cpsr) {
+		enum arm_mode mode = value & 0x1f;
+		if (arm_mode_to_number(mode) < 0 ||
+				((mode == ARM_MODE_MON || mode == ARM_MODE_1176_MON) &&
+				armv4_5_target->core_type != ARM_CORE_TYPE_SEC_EXT &&
+				armv4_5_target->core_type != ARM_CORE_TYPE_VIRT_EXT) ||
+				(mode == ARM_MODE_HYP &&
+				armv4_5_target->core_type != ARM_CORE_TYPE_VIRT_EXT))
+			return ERROR_COMMAND_ARGUMENT_INVALID;
 		arm_set_cpsr(armv4_5_target, value);
-
-		/* Older cores need help to be in ARM mode during halt
-		 * mode debug, so we clear the J and T bits if we flush.
-		 * For newer cores (v6/v7a/v7r) we don't need that, but
-		 * it won't hurt since CPSR is always flushed anyway.
-		 */
-		if (armv4_5_target->core_mode !=
-			(enum arm_mode)(value & 0x1f)) {
-			LOG_DEBUG("changing ARM core mode to '%s'",
-				arm_mode_name(value & 0x1f));
-			value &= ~((1 << 24) | (1 << 5));
-			uint8_t t[4];
-			buf_set_u32(t, 0, 32, value);
-			armv4_5_target->write_core_reg(target, reg,
-				16, ARM_MODE_ANY, t);
-		}
 	} else {
 		buf_set_u32(reg->value, 0, 32, value);
 		if (reg->size == 64) {
@@ -1317,6 +1309,37 @@ const char *arm_get_gdb_arch(struct target *target)
 	return "arm";
 }
 
+int arm_get_gdb_reg(struct target *target, uint32_t reg_num, struct reg **reg)
+{
+	struct arm *arm = target_to_arm(target);
+
+	*reg = NULL;
+	if (reg_num < 16) {
+		if (!arm->core_cache || !arm->map || !is_arm_mode(arm->core_mode))
+			return ERROR_FAIL;
+		/* The XML aliases keep fixed names/numbers, but data access must
+		 * follow CPSR, including r8-r12 in FIQ and SP/LR in every mode. */
+		*reg = arm_reg_current(arm, reg_num);
+	} else {
+		*reg = register_get_by_number(target->reg_cache, reg_num, true);
+	}
+	return *reg ? ERROR_OK : ERROR_COMMAND_ARGUMENT_INVALID;
+}
+
+int arm_prepare_gdb_reg_write(struct target *target,
+		struct reg *const *reg_list, uint8_t *const *values, int count)
+{
+	struct arm *arm = target_to_arm(target);
+
+	/* A G packet carries CPSR after SP/LR. Select its mode before binding
+	 * any banked data, independently of that wire order. */
+	for (int i = 0; i < count; i++) {
+		if (reg_list[i] == arm->cpsr && values[i])
+			return arm->cpsr->type->set(arm->cpsr, values[i]);
+	}
+	return ERROR_OK;
+}
+
 int arm_get_gdb_reg_list(struct target *target,
 	struct reg **reg_list[], int *reg_list_size,
 	enum target_register_class reg_class)
@@ -1825,6 +1848,13 @@ int arm_init_arch_info(struct target *target, struct arm *arm)
 	arm->target = target;
 
 	arm->common_magic = ARM_COMMON_MAGIC;
+
+	if (target->type->get_gdb_reg_list == arm_get_gdb_reg_list) {
+		if (!target->type->get_gdb_reg)
+			target->type->get_gdb_reg = arm_get_gdb_reg;
+		if (!target->type->prepare_gdb_reg_write)
+			target->type->prepare_gdb_reg_write = arm_prepare_gdb_reg_write;
+	}
 
 	/* core_type may be overridden by subtype logic */
 	if (arm->core_type != ARM_CORE_TYPE_M_PROFILE) {

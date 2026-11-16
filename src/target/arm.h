@@ -319,6 +319,10 @@ extern const struct command_registration arm_all_profiles_command_handlers[];
 
 int arm_arch_state(struct target *target);
 const char *arm_get_gdb_arch(struct target *target);
+int arm_get_gdb_reg(struct target *target, uint32_t reg_num, struct reg **reg);
+int arm_prepare_gdb_reg_write(struct target *target, struct reg *const *reg_list,
+		uint8_t *const *values, int count);
+
 int arm_get_gdb_reg_list(struct target *target,
 		struct reg **reg_list[], int *reg_list_size,
 		enum target_register_class reg_class);
