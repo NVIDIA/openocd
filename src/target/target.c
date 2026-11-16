@@ -795,6 +795,7 @@ static inline void target_reset_examined(struct target *target)
 {
 	target->examined = false;
 	target->retry_examine = false;
+	target->state = TARGET_UNKNOWN;
 }
 
 static int default_examine(struct target *target)
@@ -809,8 +810,8 @@ static int default_check_reset(struct target *target)
 	return ERROR_OK;
 }
 
-/* Equivalent Tcl code arp_examine_one is in src/target/startup.tcl
- * Keep in sync */
+/* Use to be similar to arp_examine_one in src/target/startup.tcl, now
+ * everyone call this function to avoid any discrepancies. */
 int target_examine_one(struct target *target)
 {
 	if (!target->retry_examine)
@@ -3079,8 +3080,8 @@ static bool is_poll_safe(void)
 {
 	if (transport_is_jtag() || transport_is_swd())
 		return is_jtag_poll_safe();
-	/* For other transports t is always safe */
-	return true;
+	/* For other transports it is always safe, but check if disabled by user */
+	return jtag_poll_get_enabled();
 }
 
 /* process target state changes */
@@ -5873,13 +5874,10 @@ static int jim_target_examine(Jim_Interp *interp, int argc, Jim_Obj *const *argv
 		return JIM_OK;
 	}
 
-	int e = target->type->examine(target);
+	int e = target_examine_one (target);
 	if (e != ERROR_OK) {
-		target_reset_examined(target);
 		return JIM_ERR;
 	}
-
-	target_set_examined(target);
 
 	return JIM_OK;
 }
