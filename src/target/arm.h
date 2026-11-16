@@ -251,7 +251,7 @@ struct arm {
 	struct mem_ap *debug_ap;
 
 	/*
-	 * The semihosting trap fields are last on purpose. This structure is
+	 * The fields from here on are last on purpose. This structure is
 	 * embedded in the per-architecture ones, so anything inserted earlier
 	 * moves every field after it, and an object file built against an
 	 * older copy of this header would then disagree about where they live.
@@ -262,6 +262,22 @@ struct arm {
 
 	/** setup_semihosting() can arm a vector other than SVC. */
 	bool semihosting_trap_selectable;
+
+	/**
+	 * The VFPv3 implementation has 16 double-precision registers rather
+	 * than 32, so d16..d31 stay out of the register cache. Every Cortex-R
+	 * FPU is one of these.
+	 */
+	bool arm_vfp_d16;
+
+	/**
+	 * The FPU cannot be accessed, because the core has none or software
+	 * has not enabled it. The floating point registers then read as zero
+	 * and writes to them are dropped, rather than run instructions the
+	 * core would refuse, and the register list GDB was given stays as it
+	 * was.
+	 */
+	bool arm_vfp_inaccessible;
 };
 
 /** Convert target handle to generic ARM target state handle. */
@@ -294,6 +310,7 @@ struct arm_reg {
 
 struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm);
 void arm_free_reg_cache(struct arm *arm);
+unsigned int arm_vfp_num_regs(const struct arm *arm);
 
 struct reg_cache *armv8_build_reg_cache(struct target *target);
 

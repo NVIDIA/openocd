@@ -1073,11 +1073,192 @@ static int cortex_a_debug_entry(struct target *target)
 	return retval;
 }
 
+/* CPACR's CP10 and CP11 access fields, which together cover the FPU. */
+#define CPACR_CP10_CP11		(0xfU << 20)
+
+/* FPEXC.EN: the FPU is enabled. */
+#define FPEXC_EN		(1U << 30)
+
+/*
+ * Issues one instruction that leaves its result in r0 and reports whether the
+ * core refused it as undefined. An undefined instruction in debug state does
+ * nothing but set the sticky Undefined flag in DBGDSCR, so the transfer that
+ * follows it would otherwise hand back whatever r0 last held. The sticky flags
+ * are cleared first, so that one left behind by an earlier instruction is not
+ * taken for this one's, and again afterwards.
+ */
+static int cortex_a_read_r0_checked(struct target *target, uint32_t opcode,
+		uint32_t *value, bool *undefined)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	uint32_t dscr;
+	int retval;
+
+	retval = mem_ap_write_atomic_u32(armv7a->arm.debug_ap,
+			armv7a->debug_base + CPUDBG_DRCR, DRCR_CLEAR_EXCEPTIONS);
+	if (retval == ERROR_OK)
+		retval = armv7a->arm.dpm->instr_read_data_r0(armv7a->arm.dpm,
+				opcode, value);
+	if (retval == ERROR_OK)
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DSCR, &dscr);
+	if (retval != ERROR_OK)
+		return retval;
+
+	*undefined = (dscr & DSCR_STICKY_UNDEFINED) != 0;
+	if (*undefined)
+		retval = mem_ap_write_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DRCR, DRCR_CLEAR_EXCEPTIONS);
+
+	return retval;
+}
+
+/*
+ * Tells a core without an FPU from one whose FPU software has not enabled,
+ * once VMRS has been refused. The CP10 and CP11 fields of CPACR read as zero
+ * whatever is written to them when there is no FPU, so a write and a read
+ * back answer the question. CPACR is put back before the target can run.
+ */
+static int cortex_a_vfp_present(struct target *target, bool *present)
+{
+	struct arm *arm = &target_to_armv7a(target)->arm;
+	uint32_t cpacr, probe = 0;
+	int retval, restore;
+
+	/* MRC/MCR p15, 0, <Rt>, c1, c0, 2: CPACR */
+	retval = arm->mrc(target, 15, 0, 2, 1, 0, &cpacr);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (cpacr & CPACR_CP10_CP11) {
+		*present = true;
+		return ERROR_OK;
+	}
+
+	retval = arm->mcr(target, 15, 0, 2, 1, 0, cpacr | CPACR_CP10_CP11);
+	if (retval == ERROR_OK)
+		retval = arm->mrc(target, 15, 0, 2, 1, 0, &probe);
+	restore = arm->mcr(target, 15, 0, 2, 1, 0, cpacr);
+	if (retval == ERROR_OK)
+		retval = restore;
+	if (retval != ERROR_OK)
+		return retval;
+
+	*present = (probe & CPACR_CP10_CP11) != 0;
+
+	return ERROR_OK;
+}
+
+/*
+ * Decides at every debug entry whether the floating point registers can be
+ * read at this halt. Whether the core has an FPU, and how many D registers, is
+ * checked once against MVFR0. That can only be read by executing VMRS, which
+ * needs the core halted, so it happens here rather than at examine time, where
+ * the register cache was built. Whether the FPU can be used is checked at
+ * every debug entry instead: a reset disables it and so can software, and
+ * MVFR0 stays readable while FPEXC.EN is clear, so only FPEXC tells. The
+ * floating point registers stay in the cache, and in the list GDB is given,
+ * whatever this finds: GDB keeps the register set it was told about when it
+ * connected. While the FPU cannot be used they read as zero instead. Never
+ * fails the caller: halting has to work whatever this finds.
+ */
+static void cortex_a_check_vfp(struct target *target)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct arm *arm = &cortex_a->armv7a_common.arm;
+	unsigned int declared = arm->arm_vfp_d16 ? 16 : 32;
+	unsigned int dregs;
+	uint32_t mvfr0, fpexc;
+	bool undefined, present, usable;
+
+	if (arm->arm_vfp_version == ARM_VFP_DISABLED)
+		return;
+
+	if (!cortex_a->vfp_checked) {
+		if (cortex_a_read_r0_checked(target, ARMV4_5_VMRS_MVFR0(0),
+				&mvfr0, &undefined) != ERROR_OK)
+			return;
+
+		if (undefined) {
+			if (cortex_a_vfp_present(target, &present) != ERROR_OK)
+				return;
+
+			/* Present but not enabled yet: ask MVFR0 again next time. */
+			if (present) {
+				arm->arm_vfp_inaccessible = true;
+				goto report;
+			}
+
+			dregs = 0;
+		} else {
+			/* MVFR0[3:0]: 0 none, 1 sixteen D registers, 2 thirty-two */
+			switch (mvfr0 & 0xf) {
+			case 1:
+				dregs = 16;
+				break;
+			case 2:
+				dregs = 32;
+				break;
+			default:
+				dregs = 0;
+				break;
+			}
+			LOG_TARGET_DEBUG(target, "MVFR0 %8.8" PRIx32 ", %u double-precision registers",
+				mvfr0, dregs);
+		}
+
+		cortex_a->vfp_checked = true;
+		cortex_a->vfp_absent = (dregs == 0);
+
+		if (dregs == 0) {
+			LOG_TARGET_INFO(target, "no floating point unit, its registers read as zero");
+		} else if (dregs > declared) {
+			LOG_TARGET_INFO(target, "core has %u double-precision registers, only d0..d%u are shown",
+				dregs, declared - 1);
+		} else if (dregs < declared) {
+			LOG_TARGET_WARNING(target, "core has %u double-precision registers, d%u..d%u will not read",
+				dregs, dregs, declared - 1);
+		}
+	}
+
+	if (cortex_a->vfp_absent) {
+		arm->arm_vfp_inaccessible = true;
+		return;
+	}
+
+	/*
+	 * FPEXC can be read with EN clear, so a refusal here means CPACR denies
+	 * CP10 and CP11 at the moment. A transport error keeps the previous
+	 * verdict.
+	 */
+	if (cortex_a_read_r0_checked(target, ARMV4_5_VMRS_FPEXC(0),
+			&fpexc, &undefined) != ERROR_OK)
+		return;
+
+	usable = !undefined && (fpexc & FPEXC_EN);
+	if (usable == !arm->arm_vfp_inaccessible)
+		return;
+
+	arm->arm_vfp_inaccessible = !usable;
+	LOG_TARGET_DEBUG(target, "floating point unit %s, FPEXC %8.8" PRIx32 "%s",
+		usable ? "usable" : "not usable", fpexc, undefined ? " (refused)" : "");
+	if (usable)
+		return;
+
+report:
+	if (!cortex_a->vfp_off_reported)
+		LOG_TARGET_INFO(target, "floating point unit not enabled, "
+			"its registers read as zero until it is");
+	cortex_a->vfp_off_reported = true;
+}
+
 static int cortex_a_post_debug_entry(struct target *target)
 {
 	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
 	struct armv7a_common *armv7a = &cortex_a->armv7a_common;
 	int retval;
+
+	cortex_a_check_vfp(target);
 
 	/* MRC p15,0,<Rt>,c1,c0,0 ; Read CP15 System Control Register */
 	retval = armv7a->arm.mrc(target, 15,
@@ -3314,6 +3495,12 @@ static int cortex_r4_target_create(struct target *target, Jim_Interp *interp)
 	}
 	cortex_a->common_magic = CORTEX_A_COMMON_MAGIC;
 	cortex_a->armv7a_common.is_armv7r = true;
+	/* The Cortex-R profile implements VFPv3-D16 where it has an FPU at all,
+	 * so d16..d31 are never present. cortex_a_check_vfp() makes the
+	 * registers read as zero if this core turns out to have no FPU.
+	 */
+	cortex_a->armv7a_common.arm.arm_vfp_version = ARM_VFP_V3;
+	cortex_a->armv7a_common.arm.arm_vfp_d16 = true;
 
 	return cortex_a_init_arch_info(target, cortex_a, mem_ap);
 }
