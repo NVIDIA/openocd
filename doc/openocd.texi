@@ -3562,6 +3562,49 @@ supported by the debug adapter.
 transport, if any.
 @end deffn
 
+@deffn {Command} {transport configure -event} @option{name} @option{body}
+Set a Jim Tcl action for an event on the selected transport.  Setting the
+same event again replaces its action.  Select the transport before configuring
+its events.  Valid event names are @code{initialized}, @code{init-failed},
+@code{connected}, @code{disconnected}, and @code{reconnected}.
+@end deffn
+
+@deffn {Command} {transport cget -event} @option{name}
+Return the configured action for an event, or an empty string if none is set.
+@end deffn
+
+@deffn {Command} {transport event-list}
+List the selected transport's configured event actions.
+@end deffn
+
+@deffn {Command} {transport invoke-event} @option{name}
+Invoke a named event on the selected transport.  This is also useful when
+testing an event action without changing the physical link.
+@end deffn
+
+The common transport layer emits @code{initialized} and @code{init-failed}
+after @command{transport init}.  The CSWP transport emits @code{connected}
+when a connection is enabled, @code{disconnected} when recovery starts, and
+@code{reconnected} after recovery succeeds.  JTAG and SWD emit @code{connected}
+after a successful DAP connection, @code{disconnected} when a DAP fault is detected
+or the DAP quits, and both @code{connected} and @code{reconnected} after
+successful recovery.  HLA JTAG
+and HLA SWD emit connection events when their HLA interface opens or closes.
+SWIM emits @code{connected}
+after initialization and both @code{connected} and @code{reconnected} after
+its reconnect operation succeeds.  AICE JTAG emits @code{connected} after
+target identification; it has no runtime reconnect operation.
+@code{disconnected} is emitted for transports that have a shutdown sequence.
+during transport cleanup.
+For example:
+
+@example
+transport select cswp
+transport configure -event disconnected @{
+    echo "CSWP connection lost"
+@}
+@end example
+
 @subsection JTAG Transport
 @cindex JTAG
 JTAG is the original transport supported by OpenOCD, and most

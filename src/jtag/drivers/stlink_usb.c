@@ -4188,6 +4188,9 @@ static int stlink_dap_op_connect(struct adiv5_dap *dap)
 	else
 		dap->do_reconnect = true;
 
+	if (retval == ERROR_OK)
+		transport_set_connected(get_current_transport(), true);
+
 	return retval;
 }
 
@@ -4195,15 +4198,23 @@ static int stlink_dap_op_connect(struct adiv5_dap *dap)
 static int stlink_dap_check_reconnect(struct adiv5_dap *dap)
 {
 	int retval;
+	bool was_connected;
+	struct transport *transport;
 
 	if (!dap->do_reconnect)
 		return ERROR_OK;
 
+	transport = get_current_transport();
+	was_connected = transport_get_connected(transport);
+	transport_set_connected(transport, false);
 	retval = stlink_dap_reinit_interface();
 	if (retval != ERROR_OK)
 		return retval;
 
-	return stlink_dap_op_connect(dap);
+	retval = stlink_dap_op_connect(dap);
+	if ((retval == ERROR_OK) && was_connected)
+		transport_call_event_callbacks(transport, TRANSPORT_EVENT_RECONNECTED);
+	return retval;
 }
 
 /** */
@@ -4689,6 +4700,7 @@ static void stlink_dap_op_quit(struct adiv5_dap *dap)
 	retval = stlink_dap_closeall_ap();
 	if (retval != ERROR_OK)
 		LOG_ERROR("Error closing APs");
+	transport_set_connected(get_current_transport(), false);
 }
 
 static int stlink_dap_op_queue_dp_read(struct adiv5_dap *dap, unsigned int reg,

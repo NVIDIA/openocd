@@ -50,6 +50,7 @@ struct hl_interface_s {
 
 /** */
 int hl_interface_open(enum hl_transports tr);
+int hl_interface_close(void);
 /** */
 
 int hl_interface_init_target(struct target *t);

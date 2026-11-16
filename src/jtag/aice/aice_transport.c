@@ -399,7 +399,10 @@ static int aice_transport_init(struct command_context *cmd_ctx)
 
 	LOG_DEBUG("current transport %s", transport->name);
 
-	return aice_init_targets();
+	int retval = aice_init_targets();
+	if (retval == ERROR_OK)
+		transport_set_connected(transport, true);
+	return retval;
 }
 
 /* */

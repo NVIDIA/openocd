@@ -203,6 +203,8 @@ typedef struct cswp_conn {
 	void *client;			 /* Client context */
 	bool	enabled;			/* Flag indicating if CSWP is enabled and ready for use */
 	bool  reconnect;		/* Flag indicating we need to reconnect after an error */
+	bool  connected;		/* Flag indicating that we connected successfully
+												 (connected event sent) */
 	int last_err;				/* SOME functions store the last CSWP error code in here
 											   only valid if you got ERROR_CHECK_LAST_CSWPERR return
 											   code. */
@@ -259,6 +261,7 @@ static LIST_HEAD(cswp_connections);
  */
 static int cswp_disable(cswp_conn_t* conn);
 static int cswp_enable(cswp_conn_t* conn);
+static struct transport cswp_transport;
 
 /*
  * Streaming trace targets the same probe as the synchronous debug client, so
@@ -889,6 +892,7 @@ cswp_check_connection (cswp_conn_t* conn) {
 		return false;
 	}
 	LOG_DEBUG("CSWP connection restored successfully.");
+	transport_call_event_callbacks(&cswp_transport, TRANSPORT_EVENT_RECONNECTED);
 	return true;
 }
 
@@ -1205,6 +1209,8 @@ cswp_enable(cswp_conn_t* conn) {
 	}
 
 	LOG_INFO("CSWP debug interface is enabled.");
+	conn->connected = true;
+	transport_call_event_callbacks(&cswp_transport, TRANSPORT_EVENT_CONNECTED);
 
 	return ERROR_OK;
 }
@@ -1289,6 +1295,11 @@ cswp_disable(cswp_conn_t* conn) {
 						" %s.", cswp_conn_name(conn),
 						retval == ERROR_OK ? "successfully" : "with errors");
 	conn->enabled = false;
+	/* Tell the world CSWP disconnected, but only if sent connected first */
+	if (conn->connected) {
+		conn->connected = false;
+		transport_call_event_callbacks(&cswp_transport, TRANSPORT_EVENT_DISCONNECTED);
+	}
 
 	return retval;
 }

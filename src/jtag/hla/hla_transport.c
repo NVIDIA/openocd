@@ -6,6 +6,9 @@
  *                                                                         *
  *   Copyright (C) 2012 by Spencer Oliver                                  *
  *   spen@spen-soft.co.uk                                                  *
+ *                                                                         *
+ *   Copyright (C) 2026 NVIDIA CORPORATION & AFFILIATES                    *
+ *   rmachet@nvidia.com                                                    *
  ***************************************************************************/
 
 #ifdef HAVE_CONFIG_H
@@ -172,7 +175,23 @@ static int hl_transport_init(struct command_context *cmd_ctx)
 	if (retval != ERROR_OK)
 		return retval;
 
-	return hl_interface_init_target(t);
+	retval = hl_interface_init_target(t);
+	if (retval != ERROR_OK)
+		return retval;
+
+	transport_set_connected(transport, true);
+	return ERROR_OK;
+}
+
+static int hl_transport_terminate(void)
+{
+	struct transport *transport = get_current_transport();
+	if (!transport || !transport_is_hla() || !transport->connected)
+		return ERROR_OK;
+
+	int retval = hl_interface_close();
+	transport_set_connected(transport, false);
+	return retval;
 }
 
 static int hl_jtag_transport_select(struct command_context *cmd_ctx)
@@ -196,6 +215,7 @@ static struct transport hl_swd_transport = {
 	.name = "hla_swd",
 	.select = hl_swd_transport_select,
 	.init = hl_transport_init,
+	.terminate = hl_transport_terminate,
 	.override_target = hl_interface_override_target,
 };
 
@@ -203,6 +223,7 @@ static struct transport hl_jtag_transport = {
 	.name = "hla_jtag",
 	.select = hl_jtag_transport_select,
 	.init = hl_transport_init,
+	.terminate = hl_transport_terminate,
 	.override_target = hl_interface_override_target,
 };
 
