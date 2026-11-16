@@ -57,6 +57,7 @@
 #include <helper/bits.h>
 #include <helper/time_support.h>
 #include <helper/types.h>
+#include <rtt/rtt.h>
 
 struct cortex_a_private_config {
 	struct mem_ap_private_config *mem_ap_pc;
@@ -3435,6 +3436,9 @@ static const struct command_registration cortex_a_command_handlers[] = {
 		.chain = armv7a_command_handlers,
 	},
 	{
+		.chain = rtt_target_command_handlers,
+	},
+	{
 		.name = "cortex_a",
 		.mode = COMMAND_ANY,
 		.help = "Cortex-A command group",
@@ -3517,6 +3521,9 @@ static const struct command_registration cortex_r4_exec_command_handlers[] = {
 static const struct command_registration cortex_r4_command_handlers[] = {
 	{
 		.chain = arm_command_handlers,
+	},
+	{
+		.chain = rtt_target_command_handlers,
 	},
 	{
 		.name = "cortex_r4",
