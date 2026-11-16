@@ -4045,6 +4045,8 @@ struct target_type cortexa_target = {
 	/* REVISIT allow exporting VFP3 registers ... */
 	.get_gdb_arch = arm_get_gdb_arch,
 	.get_gdb_reg_list = arm_get_gdb_reg_list,
+	.get_gdb_reg = arm_get_gdb_reg,
+	.prepare_gdb_reg_write = arm_prepare_gdb_reg_write,
 
 	.read_memory = cortex_a_read_memory,
 	.write_memory = cortex_a_write_memory,
@@ -4135,6 +4137,8 @@ struct target_type cortexr4_target = {
 	/* REVISIT allow exporting VFP3 registers ... */
 	.get_gdb_arch = arm_get_gdb_arch,
 	.get_gdb_reg_list = arm_get_gdb_reg_list,
+	.get_gdb_reg = arm_get_gdb_reg,
+	.prepare_gdb_reg_write = arm_prepare_gdb_reg_write,
 
 	.read_memory = cortex_a_read_phys_memory,
 	.write_memory = cortex_a_write_phys_memory,

@@ -1298,62 +1298,110 @@ static int gdb_set_registers_packet(struct connection *connection,
 		char const *packet, int packet_size)
 {
 	struct target *target = get_target_from_connection(connection);
-	int i;
 	struct reg **reg_list;
 	int reg_list_size;
 	int retval;
-	char const *packet_p;
 
 #ifdef _DEBUG_GDB_IO_
 	LOG_DEBUG("-");
 #endif
 
-	/* skip command character */
 	packet++;
 	packet_size--;
-
-	if (packet_size % 2) {
-		LOG_WARNING("GDB set_registers packet with uneven characters received, dropping connection");
+	if (packet_size < 0 || packet_size % 2) {
+		LOG_WARNING("GDB set_registers packet has an invalid length");
 		return ERROR_SERVER_REMOTE_CLOSED;
 	}
-
 	retval = target_get_gdb_reg_list(target, &reg_list, &reg_list_size,
 			REG_CLASS_GENERAL);
 	if (retval != ERROR_OK)
 		return gdb_error(connection, retval);
-
-	packet_p = packet;
-	for (i = 0; i < reg_list_size; i++) {
-		uint8_t *bin_buf;
-		if (!reg_list[i] || !reg_list[i]->exist || reg_list[i]->hidden)
-			continue;
-		int chars = (DIV_ROUND_UP(reg_list[i]->size, 8) * 2);
-
-		if (packet_p + chars > packet + packet_size)
-			LOG_ERROR("BUG: register packet is too small for registers");
-
-		bin_buf = malloc(DIV_ROUND_UP(reg_list[i]->size, 8));
-		gdb_target_to_reg(target, packet_p, chars, bin_buf);
-
-		retval = reg_list[i]->type->set(reg_list[i], bin_buf);
-		if (retval != ERROR_OK && gdb_report_register_access_error) {
-			LOG_DEBUG("Couldn't set register %s.", reg_list[i]->name);
-			free(reg_list);
-			free(bin_buf);
-			return gdb_error(connection, retval);
-		}
-
-		/* advance packet pointer */
-		packet_p += chars;
-
-		free(bin_buf);
+	if (reg_list_size <= 0) {
+		free(reg_list);
+		return gdb_error(connection, ERROR_FAIL);
 	}
 
-	/* free struct reg *reg_list[] array allocated by get_gdb_reg_list */
+	int value_count = reg_list_size;
+	uint8_t **values = calloc(value_count, sizeof(*values));
+	uint32_t *sizes = calloc(value_count, sizeof(*sizes));
+	if (!values || !sizes) {
+		retval = ERROR_FAIL;
+		goto out;
+	}
+	size_t expected = 0;
+	for (int i = 0; i < value_count; i++) {
+		if (!reg_list[i] || !reg_list[i]->exist || reg_list[i]->hidden)
+			continue;
+		sizes[i] = reg_list[i]->size;
+		expected += DIV_ROUND_UP(sizes[i], 8) * 2;
+	}
+	if (expected != (size_t)packet_size) {
+		LOG_ERROR("GDB register packet has %d characters, expected %zu", packet_size, expected);
+		retval = ERROR_SERVER_REMOTE_CLOSED;
+		goto out;
+	}
+
+	/* Decode the complete packet before changing any register state. */
+	const char *packet_p = packet;
+	for (int i = 0; i < value_count; i++) {
+		if (!sizes[i])
+			continue;
+		size_t bytes = DIV_ROUND_UP(sizes[i], 8);
+		values[i] = malloc(bytes);
+		if (!values[i]) {
+			retval = ERROR_FAIL;
+			goto out;
+		}
+		gdb_target_to_reg(target, packet_p, bytes * 2, values[i]);
+		packet_p += bytes * 2;
+	}
+
+	retval = target_prepare_gdb_reg_write(target, reg_list, values, value_count);
+	if (retval != ERROR_OK)
+		goto out;
+	if (target->type->prepare_gdb_reg_write) {
+		/* Preparing a CPU-mode change can select a different register bank,
+		 * while the packet positions and widths stay fixed. */
+		free(reg_list);
+		reg_list = NULL;
+		retval = target_get_gdb_reg_list(target, &reg_list, &reg_list_size,
+				REG_CLASS_GENERAL);
+		if (retval != ERROR_OK)
+			goto out;
+		if (reg_list_size != value_count) {
+			retval = ERROR_FAIL;
+			goto out;
+		}
+	}
+
+	for (int i = 0; i < value_count; i++) {
+		if (!values[i])
+			continue;
+		if (!reg_list[i] || !reg_list[i]->exist || reg_list[i]->hidden ||
+				reg_list[i]->size != sizes[i]) {
+			retval = ERROR_FAIL;
+			goto out;
+		}
+		retval = reg_list[i]->type->set(reg_list[i], values[i]);
+		if (retval != ERROR_OK && gdb_report_register_access_error) {
+			LOG_DEBUG("Couldn't set register %s.", reg_list[i]->name);
+			goto out;
+		}
+	}
+	retval = ERROR_OK;
+out:
+	if (values) {
+		for (int i = 0; i < value_count; i++)
+			free(values[i]);
+	}
+	free(values);
+	free(sizes);
 	free(reg_list);
-
+	if (retval == ERROR_SERVER_REMOTE_CLOSED)
+		return retval;
+	if (retval != ERROR_OK)
+		return gdb_error(connection, retval);
 	gdb_put_packet(connection, "OK", 2);
-
 	return ERROR_OK;
 }
 
@@ -1361,48 +1409,40 @@ static int gdb_get_register_packet(struct connection *connection,
 	char const *packet, int packet_size)
 {
 	struct target *target = get_target_from_connection(connection);
-	char *reg_packet;
 	int reg_num = strtoul(packet + 1, NULL, 16);
-	struct reg **reg_list;
-	int reg_list_size;
+	struct reg *reg;
 	int retval;
 
 #ifdef _DEBUG_GDB_IO_
 	LOG_DEBUG("-");
 #endif
 
-	if ((target->rtos) && (rtos_get_gdb_reg(connection, reg_num) == ERROR_OK))
+	if (target->rtos && rtos_get_gdb_reg(connection, reg_num) == ERROR_OK)
 		return ERROR_OK;
 
-	retval = target_get_gdb_reg_list_noread(target, &reg_list, &reg_list_size,
-			REG_CLASS_ALL);
-	if (retval != ERROR_OK)
-		return gdb_error(connection, retval);
-
-	if ((reg_list_size <= reg_num) || !reg_list[reg_num] ||
-		!reg_list[reg_num]->exist || reg_list[reg_num]->hidden) {
+	retval = target_get_gdb_reg(target, reg_num, &reg);
+	if (retval == ERROR_COMMAND_ARGUMENT_INVALID) {
 		LOG_ERROR("gdb requested a non-existing register (reg_num=%d)", reg_num);
 		return ERROR_SERVER_REMOTE_CLOSED;
 	}
+	if (retval != ERROR_OK)
+		return gdb_error(connection, retval);
 
-	if (!reg_list[reg_num]->valid) {
-		retval = reg_list[reg_num]->type->get(reg_list[reg_num]);
+	if (!reg->valid) {
+		retval = reg->type->get(reg);
 		if (retval != ERROR_OK && gdb_report_register_access_error) {
-			LOG_DEBUG("Couldn't get register %s.", reg_list[reg_num]->name);
-			free(reg_list);
+			LOG_DEBUG("Couldn't get register %s.", reg->name);
 			return gdb_error(connection, retval);
 		}
 	}
 
-	reg_packet = calloc(DIV_ROUND_UP(reg_list[reg_num]->size, 8) * 2 + 1, 1); /* plus one for string termination null */
-
-	gdb_str_to_target(target, reg_packet, reg_list[reg_num]);
-
-	gdb_put_packet(connection, reg_packet, DIV_ROUND_UP(reg_list[reg_num]->size, 8) * 2);
-
-	free(reg_list);
+	size_t chars = DIV_ROUND_UP(reg->size, 8) * 2;
+	char *reg_packet = calloc(chars + 1, 1);
+	if (!reg_packet)
+		return gdb_error(connection, ERROR_FAIL);
+	gdb_str_to_target(target, reg_packet, reg);
+	gdb_put_packet(connection, reg_packet, chars);
 	free(reg_packet);
-
 	return ERROR_OK;
 }
 
@@ -1412,8 +1452,7 @@ static int gdb_set_register_packet(struct connection *connection,
 	struct target *target = get_target_from_connection(connection);
 	char *separator;
 	int reg_num = strtoul(packet + 1, &separator, 16);
-	struct reg **reg_list;
-	int reg_list_size;
+	struct reg *reg;
 	int retval;
 
 #ifdef _DEBUG_GDB_IO_
@@ -1424,55 +1463,39 @@ static int gdb_set_register_packet(struct connection *connection,
 		LOG_ERROR("GDB 'set register packet', but no '=' following the register number");
 		return ERROR_SERVER_REMOTE_CLOSED;
 	}
+	retval = target_get_gdb_reg(target, reg_num, &reg);
+	if (retval == ERROR_COMMAND_ARGUMENT_INVALID) {
+		LOG_ERROR("gdb requested a non-existing register (reg_num=%d)", reg_num);
+		return ERROR_SERVER_REMOTE_CLOSED;
+	}
+	if (retval != ERROR_OK)
+		return gdb_error(connection, retval);
+
+	/* Validate the value before an RTOS setter can read it. */
 	size_t chars = strlen(separator + 1);
+	if (chars != DIV_ROUND_UP(reg->size, 8) * 2) {
+		LOG_ERROR("gdb sent %zu bits for a %" PRIu32 "-bit register (%s)",
+				chars * 4, reg->size, reg->name);
+		return ERROR_SERVER_REMOTE_CLOSED;
+	}
 	uint8_t *bin_buf = malloc(chars / 2);
+	if (!bin_buf)
+		return gdb_error(connection, ERROR_FAIL);
 	gdb_target_to_reg(target, separator + 1, chars, bin_buf);
 
-	if ((target->rtos) &&
-			(rtos_set_reg(connection, reg_num, bin_buf) == ERROR_OK)) {
+	if (target->rtos && rtos_set_reg(connection, reg_num, bin_buf) == ERROR_OK) {
 		free(bin_buf);
 		gdb_put_packet(connection, "OK", 2);
 		return ERROR_OK;
 	}
 
-	retval = target_get_gdb_reg_list_noread(target, &reg_list, &reg_list_size,
-			REG_CLASS_ALL);
-	if (retval != ERROR_OK) {
-		free(bin_buf);
-		return gdb_error(connection, retval);
-	}
-
-	if ((reg_list_size <= reg_num) || !reg_list[reg_num] ||
-		!reg_list[reg_num]->exist || reg_list[reg_num]->hidden) {
-		LOG_ERROR("gdb requested a non-existing register (reg_num=%d)", reg_num);
-		free(bin_buf);
-		free(reg_list);
-		return ERROR_SERVER_REMOTE_CLOSED;
-	}
-
-	if (chars != (DIV_ROUND_UP(reg_list[reg_num]->size, 8) * 2)) {
-		LOG_ERROR("gdb sent %zu bits for a %" PRIu32 "-bit register (%s)",
-				chars * 4, reg_list[reg_num]->size, reg_list[reg_num]->name);
-		free(bin_buf);
-		free(reg_list);
-		return ERROR_SERVER_REMOTE_CLOSED;
-	}
-
-	gdb_target_to_reg(target, separator + 1, chars, bin_buf);
-
-	retval = reg_list[reg_num]->type->set(reg_list[reg_num], bin_buf);
-	if (retval != ERROR_OK && gdb_report_register_access_error) {
-		LOG_DEBUG("Couldn't set register %s.", reg_list[reg_num]->name);
-		free(bin_buf);
-		free(reg_list);
-		return gdb_error(connection, retval);
-	}
-
-	gdb_put_packet(connection, "OK", 2);
-
+	retval = reg->type->set(reg, bin_buf);
 	free(bin_buf);
-	free(reg_list);
-
+	if (retval != ERROR_OK && gdb_report_register_access_error) {
+		LOG_DEBUG("Couldn't set register %s.", reg->name);
+		return gdb_error(connection, retval);
+	}
+	gdb_put_packet(connection, "OK", 2);
 	return ERROR_OK;
 }
 

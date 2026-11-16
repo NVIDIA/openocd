@@ -308,17 +308,21 @@ static int hwthread_get_thread_reg(struct rtos *rtos, int64_t thread_id,
 		return ERROR_FAIL;
 	}
 
-	struct reg *reg = register_get_by_number(curr->reg_cache, reg_num, true);
-	if (!reg) {
+	struct reg *reg;
+	int retval = target_get_gdb_reg(curr, reg_num, &reg);
+	if (retval != ERROR_OK) {
 		LOG_ERROR("Couldn't find register %" PRIu32 " in thread %" PRId64 ".", reg_num,
 				thread_id);
-		return ERROR_FAIL;
+		return retval;
 	}
 
-	if (reg->type->get(reg) != ERROR_OK)
+	/* A valid value can contain a pending debugger write. Reading hardware
+	 * here would discard it and adds needless probe transactions. */
+	if (!reg->valid && reg->type->get(reg) != ERROR_OK)
 		return ERROR_FAIL;
 
-	rtos_reg->number = reg->number;
+	/* The selected bank can have a different register number in the XML. */
+	rtos_reg->number = reg_num;
 	rtos_reg->size = reg->size;
 	unsigned bytes = (reg->size + 7) / 8;
 	assert(bytes <= sizeof(rtos_reg->value));
@@ -338,9 +342,10 @@ static int hwthread_set_reg(struct rtos *rtos, uint32_t reg_num, uint8_t *reg_va
 	if (!curr)
 		return ERROR_FAIL;
 
-	struct reg *reg = register_get_by_number(curr->reg_cache, reg_num, true);
-	if (!reg)
-		return ERROR_FAIL;
+	struct reg *reg;
+	int retval = target_get_gdb_reg(curr, reg_num, &reg);
+	if (retval != ERROR_OK)
+		return retval;
 
 	return reg->type->set(reg, reg_value);
 }

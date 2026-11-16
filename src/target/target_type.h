@@ -106,6 +106,23 @@ struct target_type {
 			struct reg **reg_list[], int *reg_list_size,
 			enum target_register_class reg_class);
 
+	/**
+	 * Resolve storage for a GDB register number without reading its value.
+	 * This may differ from the fixed descriptor used in the target XML,
+	 * for example when ARM SP/LR select a mode-specific register bank.
+	 * Use target_get_gdb_reg() instead of calling this method directly.
+	 */
+	int (*get_gdb_reg)(struct target *target, uint32_t reg_num, struct reg **reg);
+
+	/**
+	 * Prepare a decoded bulk GDB write before resolving register storage.
+	 * Values correspond to REG_CLASS_GENERAL list positions; absent values
+	 * are NULL. A target may update its cached CPU mode here, but must not
+	 * change the register layout or take ownership of the buffers.
+	 */
+	int (*prepare_gdb_reg_write)(struct target *target, struct reg *const *reg_list,
+			uint8_t *const *values, int count);
+
 	/* target memory access
 	* size: 1 = byte (8bit), 2 = half-word (16bit), 4 = word (32bit)
 	* count: number of items of <size>

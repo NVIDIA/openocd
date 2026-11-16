@@ -536,6 +536,17 @@ int target_get_gdb_reg_list_noread(struct target *target,
 		enum target_register_class reg_class);
 
 /**
+ * Resolve the cached storage for a GDB register number. Target descriptions
+ * can expose fixed aliases whose storage depends on the current CPU mode.
+ * This function does not invoke the register's get or set method.
+ */
+int target_get_gdb_reg(struct target *target, uint32_t reg_num, struct reg **reg);
+
+/** Prepare a bulk write without changing its register layout or buffers. */
+int target_prepare_gdb_reg_write(struct target *target, struct reg *const *reg_list,
+		uint8_t *const *values, int count);
+
+/**
  * Check if @a target allows GDB connections.
  *
  * Some target do not implement the necessary code required by GDB.

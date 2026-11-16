@@ -1592,6 +1592,50 @@ int target_get_gdb_reg_list_noread(struct target *target,
 	return target_get_gdb_reg_list(target, reg_list, reg_list_size, reg_class);
 }
 
+int target_get_gdb_reg(struct target *target, uint32_t reg_num, struct reg **reg)
+{
+	*reg = NULL;
+	if (!target_was_examined(target)) {
+		LOG_ERROR("Target not examined yet");
+		return ERROR_FAIL;
+	}
+
+	int retval;
+	if (target->type->get_gdb_reg) {
+		retval = target->type->get_gdb_reg(target, reg_num, reg);
+	} else {
+		struct reg **reg_list;
+		int reg_list_size;
+		retval = target_get_gdb_reg_list_noread(target, &reg_list,
+				&reg_list_size, REG_CLASS_ALL);
+		if (retval != ERROR_OK)
+			return retval;
+		if (reg_list_size > 0 && reg_num < (uint32_t)reg_list_size)
+			*reg = reg_list[reg_num];
+		free(reg_list);
+	}
+
+	if (retval != ERROR_OK) {
+		*reg = NULL;
+		return retval;
+	}
+	if (!*reg || !(*reg)->exist || (*reg)->hidden) {
+		*reg = NULL;
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+	return ERROR_OK;
+}
+
+int target_prepare_gdb_reg_write(struct target *target, struct reg *const *reg_list,
+		uint8_t *const *values, int count)
+{
+	if (!target_was_examined(target))
+		return ERROR_FAIL;
+	if (target->type->prepare_gdb_reg_write)
+		return target->type->prepare_gdb_reg_write(target, reg_list, values, count);
+	return ERROR_OK;
+}
+
 bool target_supports_gdb_connection(struct target *target)
 {
 	/*
