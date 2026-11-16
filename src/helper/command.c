@@ -32,6 +32,7 @@
 #include "log.h"
 #include "time_support.h"
 #include "jim-eventloop.h"
+#include "server/server.h"
 
 /* nice short description of source file */
 #define __THIS__FILE__ "command.c"
@@ -293,7 +294,6 @@ static struct command *register_command(struct command_context *context,
 		free(full_name);
 		return c;
 	}
-
 	c = command_new(context, full_name, cr);
 	if (!c) {
 		free(full_name);
@@ -740,22 +740,98 @@ static int jim_capture(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 }
 
 struct help_entry {
-	struct list_head lh;
 	char *cmd_name;
 	char *help;
 	char *usage;
 };
+
+/* Shared by shallow copies of command_context. The table owns its entries. */
+struct help_store {
+	Jim_HashTable entries;
+};
+
+static unsigned int help_hash(const void *key)
+{
+	/* FNV-1a over the complete command name, including the target prefix. */
+	const unsigned char *name = key;
+	unsigned int hash = 2166136261U;
+	while (*name) {
+		hash ^= *name++;
+		hash *= 16777619U;
+	}
+	return hash;
+}
+
+static int help_key_compare(void *privdata, const void *a, const void *b)
+{
+	return strcmp(a, b) == 0;
+}
+
+static void help_entry_free(void *privdata, void *data)
+{
+	struct help_entry *entry = data;
+
+	free(entry->cmd_name);
+	free(entry->help);
+	free(entry->usage);
+	free(entry);
+}
+
+static const Jim_HashTableType help_hash_type = {
+	.hashFunction = help_hash,
+	.keyCompare = help_key_compare,
+	.valDestructor = help_entry_free,
+};
+
+static int help_entry_compare(const void *a, const void *b)
+{
+	const struct help_entry * const *entry_a = a;
+	const struct help_entry * const *entry_b = b;
+
+	return strcmp((*entry_a)->cmd_name, (*entry_b)->cmd_name);
+}
 
 static COMMAND_HELPER(command_help_show, struct help_entry *c,
 	bool show_help, const char *cmd_match);
 
 static COMMAND_HELPER(command_help_show_list, bool show_help, const char *cmd_match)
 {
-	struct help_entry *entry;
+	Jim_HashTable *table = &CMD_CTX->help->entries;
+	if (!table->used)
+		return ERROR_OK;
 
-	list_for_each_entry(entry, CMD_CTX->help_list, lh)
-		CALL_COMMAND_HANDLER(command_help_show, entry, show_help, cmd_match);
-	return ERROR_OK;
+	struct help_entry **entries = calloc(table->used, sizeof(*entries));
+	if (!entries) {
+		LOG_ERROR("Out of memory");
+		return ERROR_FAIL;
+	}
+
+	/* Registration needs no ordering; sort only when displaying help. */
+	Jim_HashTableIterator *iter = Jim_GetHashTableIterator(table);
+	if (!iter) {
+		LOG_ERROR("Out of memory");
+		free(entries);
+		return ERROR_FAIL;
+	}
+	Jim_HashEntry *he;
+	size_t count = 0;
+	while ((he = Jim_NextHashEntry(iter)))
+		entries[count++] = Jim_GetHashEntryVal(he);
+	Jim_FreeHashTableIterator(iter);
+	qsort(entries, count, sizeof(*entries), help_entry_compare);
+
+	int retval = ERROR_OK;
+	for (size_t i = 0; i < count; i++) {
+		if (openocd_is_shutdown_pending()) {
+			LOG_INFO("Help command exiting due to shutdown request!");
+			break;
+		}
+		retval = CALL_COMMAND_HANDLER(command_help_show, entries[i], show_help, cmd_match);
+		if (retval != ERROR_OK)
+			break;
+	}
+	free(entries);
+	return retval;
 }
 
 #define HELP_LINE_WIDTH(_n) (int)(76 - (2 * _n))
@@ -1048,87 +1124,64 @@ static int jim_command_mode(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 
 int help_del_all_commands(struct command_context *cmd_ctx)
 {
-	struct help_entry *curr, *n;
-
-	list_for_each_entry_safe(curr, n, cmd_ctx->help_list, lh) {
-		list_del(&curr->lh);
-		free(curr->cmd_name);
-		free(curr->help);
-		free(curr->usage);
-		free(curr);
-	}
+	Jim_FreeHashTable(&cmd_ctx->help->entries);
 	return ERROR_OK;
 }
 
 static int help_del_command(struct command_context *cmd_ctx, const char *cmd_name)
 {
-	struct help_entry *curr;
-
-	list_for_each_entry(curr, cmd_ctx->help_list, lh) {
-		if (!strcmp(cmd_name, curr->cmd_name)) {
-			list_del(&curr->lh);
-			free(curr->cmd_name);
-			free(curr->help);
-			free(curr->usage);
-			free(curr);
-			break;
-		}
-	}
-
+	Jim_DeleteHashEntry(&cmd_ctx->help->entries, cmd_name);
 	return ERROR_OK;
 }
 
 static int help_add_command(struct command_context *cmd_ctx,
 	const char *cmd_name, const char *help_text, const char *usage_text)
 {
-	int cmp = -1; /* add after curr */
-	struct help_entry *curr;
-
-	list_for_each_entry_reverse(curr, cmd_ctx->help_list, lh) {
-		cmp = strcmp(cmd_name, curr->cmd_name);
-		if (cmp >= 0)
-			break;
+	Jim_HashTable *table = &cmd_ctx->help->entries;
+	Jim_HashEntry *he = Jim_FindHashEntry(table, cmd_name);
+	struct help_entry *entry = he ? Jim_GetHashEntryVal(he) : NULL;
+	char *help = help_text ? strdup(help_text) : NULL;
+	char *usage = usage_text ? strdup(usage_text) : NULL;
+	if ((help_text && !help) || (usage_text && !usage)) {
+		free(help);
+		free(usage);
+		LOG_ERROR("Out of memory");
+		return ERROR_FAIL;
 	}
 
-	struct help_entry *entry;
-	if (cmp) {
+	if (!entry) {
 		entry = calloc(1, sizeof(*entry));
-		if (!entry) {
-			LOG_ERROR("Out of memory");
-			return ERROR_FAIL;
-		}
+		if (!entry)
+			goto fail;
 		entry->cmd_name = strdup(cmd_name);
 		if (!entry->cmd_name) {
-			LOG_ERROR("Out of memory");
 			free(entry);
-			return ERROR_FAIL;
+			goto fail;
 		}
-		list_add(&entry->lh, &curr->lh);
-	} else {
-		entry = curr;
+		/* The key borrows entry->cmd_name until the value is destroyed. */
+		if (Jim_AddHashEntry(table, entry->cmd_name, entry) != JIM_OK) {
+			help_entry_free(NULL, entry);
+			goto fail;
+		}
 	}
 
 	if (help_text) {
-		char *text = strdup(help_text);
-		if (!text) {
-			LOG_ERROR("Out of memory");
-			return ERROR_FAIL;
-		}
 		free(entry->help);
-		entry->help = text;
+		entry->help = help;
 	}
 
 	if (usage_text) {
-		char *text = strdup(usage_text);
-		if (!text) {
-			LOG_ERROR("Out of memory");
-			return ERROR_FAIL;
-		}
 		free(entry->usage);
-		entry->usage = text;
+		entry->usage = usage;
 	}
 
 	return ERROR_OK;
+
+fail:
+	free(help);
+	free(usage);
+	LOG_ERROR("Unable to allocate help entry");
+	return ERROR_FAIL;
 }
 
 COMMAND_HANDLER(handle_help_add_command)
@@ -1270,12 +1323,18 @@ static const struct command_registration command_builtin_handlers[] = {
 struct command_context *command_init(const char *startup_tcl, Jim_Interp *interp)
 {
 	struct command_context *context = calloc(1, sizeof(struct command_context));
+	if (!context)
+		return NULL;
 
 	context->mode = COMMAND_EXEC;
 
-	/* context can be duplicated. Put list head on separate mem-chunk to keep list consistent */
-	context->help_list = malloc(sizeof(*context->help_list));
-	INIT_LIST_HEAD(context->help_list);
+	/* Context copies share the same help entries and index. */
+	context->help = calloc(1, sizeof(*context->help));
+	if (!context->help) {
+		free(context);
+		return NULL;
+	}
+	Jim_InitHashTable(&context->help->entries, &help_hash_type, NULL);
 
 	/* Create a jim interpreter if we were not handed one */
 	if (!interp) {
@@ -1308,7 +1367,8 @@ void command_exit(struct command_context *context)
 		return;
 
 	Jim_FreeInterp(context->interp);
-	free(context->help_list);
+	Jim_FreeHashTable(&context->help->entries);
+	free(context->help);
 	command_done(context);
 }
 
