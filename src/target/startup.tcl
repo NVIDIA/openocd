@@ -46,26 +46,6 @@ proc ocd_process_reset_inner { MODE } {
 		}
 	}
 
-	# Disable polling, during reset it is more likely to cause trouble than
-	# do the right thing and on systems with many cores it can make the many
-	# events generated to be extremely slow
-	# catch the call to poll as the polling code may fail (poll command with
-	# no args display the current setting AND calls target_poll())
-	catch {set pollres "[poll]"}
-	if { ! [info exists pollres] } {
-		echo "Warning: unable to retrieve poll command state, poll will not be disabled."
-		set current_poll "ignore"
-	} else {
-		regsub {[^:]+: ([onf]+).*} "$pollres" {\1} current_poll
-		if { ($current_poll != "on") && ($current_poll != "off") } {
-			echo "Warning: unable to parse and recognize poll command output: '$pollres', poll will not be disabled.";
-			set current_poll "ignore"
-		}
-	}
-	if { $current_poll != "ignore" } {
-		poll off
-	}
-
 	# Target event handlers *might* change which TAPs are enabled
 	# or disabled, so we fire all of them.  But don't issue any
 	# target "arp_*" commands, which may issue JTAG transactions,
@@ -83,55 +63,44 @@ proc ocd_process_reset_inner { MODE } {
 	# TAP reset events get reported; they might enable some taps.
 	set err [ catch { init_reset $MODE } ]
 	if { $err } {
-		if { $current_poll != "ignore" } {
-			# Ignore a poll failure to avoid this error confusing the user
-			catch { poll $current_poll }
-		}
 		return -code error "init_reset failed, system not reset";
 	}
 
-	try {
-		# Examine all targets on enabled taps.
-		foreach t $targets {
-			if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
-				catch "$t arp_examine allow-defer"
-			}
+	# Examine all targets on enabled taps.
+	foreach t $targets {
+		if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
+			catch "$t arp_examine allow-defer"
 		}
+	}
 
-		# Assert SRST, and report the pre/post events.
-		# Note:  no target sees SRST before "pre" or after "post".
-		foreach t $targets {
-			$t invoke-event reset-assert-pre
+	# Assert SRST, and report the pre/post events.
+	# Note:  no target sees SRST before "pre" or after "post".
+	foreach t $targets {
+		$t invoke-event reset-assert-pre
+	}
+	foreach t $targets {
+		# C code needs to know if we expect to 'halt'
+		if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
+			$t arp_reset assert $halt
 		}
-		foreach t $targets {
-			# C code needs to know if we expect to 'halt'
-			if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
-				$t arp_reset assert $halt
-			}
-		}
-		foreach t $targets {
-			$t invoke-event reset-assert-post
-		}
+	}
+	foreach t $targets {
+		$t invoke-event reset-assert-post
+	}
 
-		# Now de-assert SRST, and report the pre/post events.
-		# Note:  no target sees !SRST before "pre" or after "post".
-		foreach t $targets {
-			$t invoke-event reset-deassert-pre
+	# Now de-assert SRST, and report the pre/post events.
+	# Note:  no target sees !SRST before "pre" or after "post".
+	foreach t $targets {
+		$t invoke-event reset-deassert-pre
+	}
+	foreach t $targets {
+		# Again, de-assert code needs to know if we 'halt'
+		if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
+			$t arp_reset deassert $halt
 		}
-		foreach t $targets {
-			# Again, de-assert code needs to know if we 'halt'
-			if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
-				$t arp_reset deassert $halt
-			}
-		}
-		foreach t $targets {
-			$t invoke-event reset-deassert-post
-		}
-	} finally {
-		# Re-enable polling
-		if { $current_poll != "ignore" } {
-			poll $current_poll
-		}
+	}
+	foreach t $targets {
+		$t invoke-event reset-deassert-post
 	}
 
 	# Pass 1 - Now wait for any halt (requested as part of reset

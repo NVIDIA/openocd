@@ -798,6 +798,8 @@ static inline void target_reset_examined(struct target *target)
 	target->examined = false;
 	target->retry_examine = false;
 	target->state = TARGET_UNKNOWN;
+	target->backoff.times = 0;
+	target->backoff.count = 0;
 }
 
 static int default_examine(struct target *target)
@@ -820,19 +822,19 @@ int target_examine_one(struct target *target)
 	if (target->state == TARGET_DISABLED)
 		return ERROR_OK;
 
-	if (!target->retry_examine)
-		/* Do not re-run the callback if called before. */
-		target_call_event_callbacks(target, TARGET_EVENT_EXAMINE_START);
+	target_clear_examined(target);
+	target_call_event_callbacks(target, TARGET_EVENT_EXAMINE_START);
 
 	int retval = target->type->examine(target);
 
 	if (retval != ERROR_OK) {
-		target_reset_examined(target);
 		if (retval == ERROR_WAIT)
 			/* Do not call the callback since we are still trying. */
 			target->retry_examine = true;
-		else
+		else {
 			target_call_event_callbacks(target, TARGET_EVENT_EXAMINE_FAIL);
+			target->retry_examine = false;
+		}
 		return retval;
 	}
 
@@ -880,6 +882,8 @@ int target_examine(void)
 			}
 		}
 
+		target_reset_examined(target);
+
 		if (target->defer_examine)
 			continue;
 
@@ -921,7 +925,6 @@ static int target_set_ignore(struct target *target, bool on) {
 		target->state = TARGET_DISABLED;
 	} else {
 		/* Force re-examining the target */
-		target_reset_examined(target);
 		retval = target_examine_one(target);
 		/* ERROR_WAIT is acceptable once a target is enabled, target is not
 		 * ready but enabled. */
@@ -3254,26 +3257,53 @@ int handle_target(void *priv)
 			break;
 		}
 
-		/* If a previous examine failed we will keep trying to re-examine but
-		 * slowing things down a bit. */
-		if (target->retry_examine) {
-			if (target->backoff.times > target->backoff.count) {
-				/* do not poll this time as we failed previously */
-				target->backoff.count++;
+		/* A non-examined target must be in a disabled or unknown state, if not
+		 * this is a target that used to be found and is now lost, try to find
+		 * it (for example after reset) and rectify. */
+		if (!target_was_examined(target)
+				&& (target->state != TARGET_DISABLED)
+				&& (target->state != TARGET_UNKNOWN)) {
+			LOG_INFO("Target %s in state %s is inconsistent, trying to re-examine...",
+							target_name(target), target_state_name(target));
+			target_reset_examined(target);
+			retval = target_examine_one(target);
+			/* Target examination, we will retry on the next loop */
+			if (retval != ERROR_OK) {
+				target->retry_examine = true;
+				LOG_INFO("Examination failed, will keep trying.");
 				continue;
 			}
-			target->backoff.count = 0;
+		} else if (target->retry_examine) {
+			/* If a previous examine failed we will keep trying to re-examine but
+			 * slowing things down a bit. */
+			if (target->backoff.times > ++target->backoff.count) {
+				continue;
+			}
 			if (target_examine_one(target) != ERROR_OK) {
-				/* 100ms polling interval. Increase interval between polling up to 1.5s */
-				if (target->backoff.times * polling_interval < 1000) {
-					target->backoff.times *= 2;
+				/* 100ms polling interval. Increase interval between polling up to 5s
+				 * then keep trying every 5s up to 1mn, after that user will have to
+				 * force a re-examine unless examine itself requested a retry. */
+				if ((target->backoff.times * polling_interval) < 5000) {
 					target->backoff.times++;
+					target->backoff.times *= 2;
+				} else {
+					target->backoff.times += 5000/polling_interval;
 				}
-				LOG_DEBUG("Examination of %s failed again, retry in %dms",
-						 target_name (target), target->backoff.times * polling_interval);
+				if (!target->retry_examine) {
+					if ((target->backoff.times * polling_interval) >= 60000)
+						LOG_INFO("Examination of %s failed again, stop trying.",
+												target_name (target));
+					else
+						/* Keep trying */
+						target->retry_examine = true;
+				}
+				if (target->retry_examine)
+					LOG_DEBUG("Examination of %s failed again (%ds ago), retry in %dms",
+										target_name (target),
+										target->backoff.times * polling_interval / 1000,
+										(target->backoff.times-target->backoff.count) * polling_interval);
 				continue;
 			}
-			target->backoff.times = 0;
 		}
 
 		if (!target_was_examined(target))
@@ -3288,13 +3318,13 @@ int handle_target(void *priv)
 			/* polling may fail silently until the target has been examined */
 			retval = target_poll(target);
 			if (retval != ERROR_OK) {
-				LOG_USER("Polling target %s failed, trying to reexamine", target_name(target));
+				LOG_INFO("Polling target %s failed, trying to reexamine", target_name(target));
 				target_reset_examined(target);
 				retval = target_examine_one(target);
 				/* Target examination, we will retry on the next loop */
 				if (retval != ERROR_OK) {
 					target->retry_examine = true;
-					LOG_USER("Examination failed, will keep trying.");
+					LOG_INFO("Examination failed, will keep trying.");
 					continue;
 				}
 			}
@@ -4826,11 +4856,11 @@ static int target_jim_read_memory(Jim_Interp *interp, int argc,
 	 * argv[1] = memory address
 	 * argv[2] = desired element width in bits
 	 * argv[3] = number of elements to read
-	 * argv[4] = optional "phys"
+	 * argv[4] = optional "phys" and "silent"
 	 */
 
-	if (argc < 4 || argc > 5) {
-		Jim_WrongNumArgs(interp, 1, argv, "address width count ['phys']");
+	if (argc < 4 || argc > 6) {
+		Jim_WrongNumArgs(interp, 1, argv, "address width count ['phys' | 'silent']");
 		return JIM_ERR;
 	}
 
@@ -4861,18 +4891,23 @@ static int target_jim_read_memory(Jim_Interp *interp, int argc,
 
 	size_t count = l;
 
-	/* Arg 4: Optional 'phys'. */
+	/* Arg 4: Optional 'phys' and 'silent'. */
 	bool is_phys = false;
+	bool is_silent = false;
 
 	if (argc > 4) {
-		const char *phys = Jim_GetString(argv[4], NULL);
+		for (int arg = 4; arg < argc; arg++) {
+			const char *argstr = Jim_GetString(argv[arg], NULL);
 
-		if (strcmp(phys, "phys")) {
-			Jim_SetResultFormatted(interp, "invalid argument '%s', must be 'phys'", phys);
-			return JIM_ERR;
+			if (strcmp(argstr, "phys") == 0)
+				is_phys = true;
+			else if (strcmp(argstr, "silent") == 0)
+				is_silent = true;
+			else {
+				Jim_SetResultFormatted(interp, "invalid argument '%s', must be 'phys' or 'silent'", argstr);
+				return JIM_ERR;
+			}
 		}
-
-		is_phys = true;
 	}
 
 	switch (width_bits) {
@@ -4918,15 +4953,23 @@ static int target_jim_read_memory(Jim_Interp *interp, int argc,
 		const size_t chunk_len = MIN(count, max_chunk_len);
 
 		int retval;
+		int saved_debug_level = debug_level;
 
+		/* Turn off all messages during that access, this is used for accesses
+		 * likely to fail to reduce the amount of spam in logs. */
+		if (is_silent)
+			debug_level = LOG_LVL_SILENT;
 		if (is_phys)
 			retval = target_read_phys_memory(target, addr, width, chunk_len, buffer);
 		else
 			retval = target_read_memory(target, addr, width, chunk_len, buffer);
+		if (is_silent)
+			debug_level = saved_debug_level;
 
 		if (retval != ERROR_OK) {
-			LOG_ERROR("read_memory: read at " TARGET_ADDR_FMT " with width=%u and count=%zu failed",
-				addr, width_bits, chunk_len);
+			if (!is_silent)
+				LOG_ERROR("read_memory: read at " TARGET_ADDR_FMT " with width=%u and count=%zu failed",
+					addr, width_bits, chunk_len);
 			Jim_SetResultString(interp, "read_memory: failed to read memory", -1);
 			e = JIM_ERR;
 			break;
@@ -5179,8 +5222,8 @@ static int target_jim_write_memory(Jim_Interp *interp, int argc,
 	 * argv[4] = optional "phys"
 	 */
 
-	if (argc < 4 || argc > 5) {
-		Jim_WrongNumArgs(interp, 1, argv, "address width data ['phys']");
+	if (argc < 4 || argc > 6) {
+		Jim_WrongNumArgs(interp, 1, argv, "address width data ['phys'|'silent']");
 		return JIM_ERR;
 	}
 
@@ -5204,18 +5247,23 @@ static int target_jim_write_memory(Jim_Interp *interp, int argc,
 	const unsigned int width_bits = l;
 	size_t count = Jim_ListLength(interp, argv[3]);
 
-	/* Arg 4: Optional 'phys'. */
+	/* Arg 4: Optional 'phys' and 'silent'. */
 	bool is_phys = false;
+	bool is_silent = false;
 
 	if (argc > 4) {
-		const char *phys = Jim_GetString(argv[4], NULL);
+		for (int arg = 4; arg < argc; arg++) {
+			const char *argstr = Jim_GetString(argv[arg], NULL);
 
-		if (strcmp(phys, "phys")) {
-			Jim_SetResultFormatted(interp, "invalid argument '%s', must be 'phys'", phys);
-			return JIM_ERR;
+			if (strcmp(argstr, "phys") == 0)
+				is_phys = true;
+			else if (strcmp(argstr, "silent") == 0)
+				is_silent = true;
+			else {
+				Jim_SetResultFormatted(interp, "invalid argument '%s', must be 'phys' or 'silent'", argstr);
+				return JIM_ERR;
+			}
 		}
-
-		is_phys = true;
 	}
 
 	switch (width_bits) {
@@ -5285,15 +5333,23 @@ static int target_jim_write_memory(Jim_Interp *interp, int argc,
 		count -= chunk_len;
 
 		int retval;
+		int saved_debug_level = debug_level;
 
+		/* Turn off all messages during that access, this is used for accesses
+		 * likely to fail to reduce the amount of spam in logs. */
+		if (is_silent)
+			debug_level = LOG_LVL_SILENT;
 		if (is_phys)
 			retval = target_write_phys_memory(target, addr, width, chunk_len, buffer);
 		else
 			retval = target_write_memory(target, addr, width, chunk_len, buffer);
+		if (is_silent)
+			debug_level = saved_debug_level;
 
 		if (retval != ERROR_OK) {
-			LOG_ERROR("write_memory: write at " TARGET_ADDR_FMT " with width=%u and count=%zu failed",
-				addr,  width_bits, chunk_len);
+			if (!is_silent)
+				LOG_ERROR("write_memory: write at " TARGET_ADDR_FMT " with width=%u and count=%zu failed",
+					addr,  width_bits, chunk_len);
 			Jim_SetResultString(interp, "write_memory: failed to write memory", -1);
 			e = JIM_ERR;
 			break;
@@ -5964,6 +6020,7 @@ static int jim_target_examine(Jim_Interp *interp, int argc, Jim_Obj *const *argv
 		return JIM_OK;
 	}
 
+	target_reset_examined(target);
 	int e = target_examine_one (target);
 	if (e != ERROR_OK) {
 		return JIM_ERR;

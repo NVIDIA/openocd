@@ -91,7 +91,7 @@ static struct log_capture_state *command_log_capture_start(Jim_Interp *interp)
 	state->interp = interp;
 	state->output = jim_output;
 
-	log_add_callback(tcl_output, state);
+	log_add_callback(tcl_output, state, LOG_LVL_USER);
 
 	return state;
 }
@@ -719,7 +719,7 @@ static int jim_capture(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 	if (argc != 2)
 		return JIM_ERR;
 
-	struct log_capture_state *state = command_log_capture_start(interp);
+	struct log_capture_state *state;
 
 	/* disable polling during capture. This avoids capturing output
 	 * from polling.
@@ -728,13 +728,13 @@ static int jim_capture(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 	 * string for tcl fn's.
 	 */
 	bool save_poll_mask = jtag_poll_mask();
+	state = command_log_capture_start(interp);
 
 	const char *str = Jim_GetString(argv[1], NULL);
 	int retcode = Jim_Eval_Named(interp, str, __THIS__FILE__, __LINE__);
 
-	jtag_poll_unmask(save_poll_mask);
-
 	command_log_capture_finish(state);
+	jtag_poll_unmask(save_poll_mask);
 
 	return retcode;
 }

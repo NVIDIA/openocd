@@ -56,14 +56,16 @@ static const char * const log_strings[6] = {
 static int count;
 
 /* forward the log to the listeners */
-static void log_forward(const char *file, unsigned line, const char *function, const char *string)
+static void log_forward(enum log_levels level, const char *file, unsigned line,
+		const char *function, const char *string)
 {
 	struct log_callback *cb, *next;
 	cb = log_callbacks;
 	/* DANGER!!!! the log callback can remove itself!!!! */
 	while (cb) {
 		next = cb->next;
-		cb->fn(cb->priv, file, line, function, string);
+		if (level <= cb->maxlevel)
+			cb->fn(cb->priv, file, line, function, string);
 		cb = next;
 	}
 }
@@ -104,36 +106,38 @@ static void log_puts(enum log_levels level,
 	if (f)
 		file = f + 1;
 
-	if (debug_level >= LOG_LVL_DEBUG) {
-		/* print with count and time information */
-		int64_t t = timeval_ms() - start;
+	if (level <= debug_level) {
+		if (debug_level >= LOG_LVL_DEBUG) {
+			/* print with count and time information */
+			int64_t t = timeval_ms() - start;
 #ifdef _DEBUG_FREE_SPACE_
-		struct mallinfo info;
-		info = mallinfo();
+			struct mallinfo info;
+			info = mallinfo();
 #endif
-		fprintf(log_output, "%s%d %" PRId64 " %s:%d %s()"
+			fprintf(log_output, "%s%d %" PRId64 " %s:%d %s()"
 #ifdef _DEBUG_FREE_SPACE_
-			" %d"
+				" %d"
 #endif
-			": %s", log_strings[level + 1], count, t, file, line, function,
+				": %s", log_strings[level + 1], count, t, file, line, function,
 #ifdef _DEBUG_FREE_SPACE_
-			info.fordblks,
+				info.fordblks,
 #endif
-			string);
-	} else {
-		/* if we are using gdb through pipes then we do not want any output
-		 * to the pipe otherwise we get repeated strings */
-		fprintf(log_output, "%s%s",
-			(level > LOG_LVL_USER) ? log_strings[level + 1] : "", string);
+				string);
+		} else {
+			/* if we are using gdb through pipes then we do not want any output
+			 * to the pipe otherwise we get repeated strings */
+			fprintf(log_output, "%s%s",
+				(level > LOG_LVL_USER) ? log_strings[level + 1] : "", string);
+		}
+
+		fflush(log_output);
 	}
 
-	fflush(log_output);
-
-	/* Never forward LOG_LVL_DEBUG, too verbose and they can be found in the log
-	   if need be. Same about LOG_LVL_INFO which are state info a GDB user does
-	   not need to know. */
-	if (level < LOG_LVL_INFO)
-		log_forward(file, line, function, string);
+	/* Forward logs with the level to let the forwarder decide whether to
+	 * forward or not, except for LOG_LVL_SILENT which is used to completely
+	 * turn off messages. */
+	if (debug_level != LOG_LVL_SILENT)
+		log_forward(level, file, line, function, string);
 }
 
 void log_printf(enum log_levels level,
@@ -147,8 +151,6 @@ void log_printf(enum log_levels level,
 	va_list ap;
 
 	count++;
-	if (level > debug_level)
-		return;
 
 	va_start(ap, format);
 
@@ -167,9 +169,6 @@ void log_vprintf_lf(enum log_levels level, const char *file, unsigned line,
 	char *tmp;
 
 	count++;
-
-	if (level > debug_level)
-		return;
 
 	tmp = alloc_vprintf(format, args);
 
@@ -310,8 +309,8 @@ void log_exit(void)
 	log_output = NULL;
 }
 
-/* add/remove log callback handler */
-int log_add_callback(log_callback_fn fn, void *priv)
+/* add/remove log callback handler. level indicates the max level to forward */
+int log_add_callback(log_callback_fn fn, void *priv, enum log_levels level)
 {
 	struct log_callback *cb;
 
@@ -329,6 +328,7 @@ int log_add_callback(log_callback_fn fn, void *priv)
 
 	/* add item to the beginning of the linked list */
 	cb->fn = fn;
+	cb->maxlevel = level;
 	cb->priv = priv;
 	cb->next = log_callbacks;
 	log_callbacks = cb;

@@ -881,8 +881,8 @@ cswp_check_connection (cswp_conn_t* conn) {
 		if ((retval == ERROR_OK) || (retry > CSWP_RECONNECT_RETRIES_MAX))
 			break;
 		/* A reset or power cycle can take a long time... */
-		LOG_INFO("Trying reconnect in 5s (retry %d/%d)...", retry++,
-							CSWP_RECONNECT_RETRIES_MAX);
+		LOG_INFO("Trying reconnect in %ds (retry %d/%d)...",
+							CSWP_RECONNECT_RETRIES_DLY, retry++, CSWP_RECONNECT_RETRIES_MAX);
 		sleep(CSWP_RECONNECT_RETRIES_DLY);
 	}
 	if (retval != ERROR_OK) {

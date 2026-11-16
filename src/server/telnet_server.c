@@ -244,7 +244,7 @@ static int telnet_new_connection(struct connection *connection)
 
 	telnet_load_history(telnet_connection);
 
-	log_add_callback(telnet_log_callback, connection);
+	log_add_callback(telnet_log_callback, connection, LOG_LVL_WARNING);
 
 	return ERROR_OK;
 }

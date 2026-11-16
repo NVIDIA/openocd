@@ -163,7 +163,7 @@ bool is_jtag_poll_safe(void)
 
 bool jtag_poll_get_enabled(void)
 {
-	return jtag_poll;
+	return jtag_poll && jtag_poll_en;
 }
 
 void jtag_poll_set_enabled(bool value)

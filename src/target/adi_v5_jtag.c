@@ -36,6 +36,10 @@
 
 /*#define DEBUG_WAIT*/
 
+/* If the JTAG interface is diconnected we will try to reconnect */
+#define JTAG_RECONNECT_INTERVAL_S 	1
+#define JTAG_RECONNECT_MAX_RETRIES 30
+
 /* JTAG instructions/registers for JTAG-DP and SWJ-DP */
 #define JTAG_DP_ABORT		0xF8
 #define JTAG_DP_DPACC		0xFA
@@ -719,11 +723,21 @@ static int jtag_check_reconnect(struct adiv5_dap *dap)
 		/* If we need to reconnect, it is unlikely that the current JTAG SM state
 		 * matches the TAP and JTAG driver internal trackers, to fix that we
 		 * force a TAP reset */
-		ret = jtag_add_statemove(TAP_RESET);
-		if (ret == ERROR_OK)
-			ret = jtag_execute_queue();
-		if (ret == ERROR_OK)
-			ret = jtag_connect(dap);
+		int retry = 1;
+		while (1) {
+			ret = jtag_add_statemove(TAP_RESET);
+			if (ret == ERROR_OK)
+				ret = jtag_execute_queue();
+			if (ret == ERROR_OK)
+				ret = jtag_connect(dap);
+			/* Bail out if successful or too many retries */
+			if ((ret == ERROR_OK) || (retry > JTAG_RECONNECT_MAX_RETRIES))
+				break;
+			/* A reset or power cycle can take a long time... */
+			LOG_INFO("Trying reconnect in %ds (retry %d/%d)...",
+								JTAG_RECONNECT_INTERVAL_S, retry++,	JTAG_RECONNECT_MAX_RETRIES);
+			sleep(JTAG_RECONNECT_INTERVAL_S);
+		}
 		if (ret == ERROR_OK)
 			transport_call_event_callbacks(get_current_transport(),
 																			TRANSPORT_EVENT_RECONNECTED);
