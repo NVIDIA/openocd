@@ -2891,6 +2891,9 @@ static int cortex_a_handle_target_request(void *priv)
 		return ERROR_OK;
 	if (!target->dbg_msg_enabled)
 		return ERROR_OK;
+	/* The console owns DBGDTRTX while it runs; see dcc_rtt_start(). */
+	if (target_to_cortex_a(target)->dcc_rtt_active && rtt_started())
+		return ERROR_OK;
 
 	if (target->state == TARGET_RUNNING) {
 		uint32_t request;
@@ -3428,12 +3431,304 @@ static const struct command_registration cortex_a_exec_command_handlers[] = {
 
 	COMMAND_REGISTRATION_DONE
 };
+/*
+ * Bytes taken from the channel in one visit. The channel holds a single word,
+ * so a long run only happens when the target refills as fast as this drains,
+ * and the bound is what stops a target that always has more to say from
+ * holding the polling callback indefinitely.
+ */
+#define DCC_RTT_READ_BATCH		256U
+
+/* How long to wait for the target to take a byte before giving up on it. */
+#define DCC_RTT_WRITE_TIMEOUT_MS	100
+
+/* One channel each way is all the two registers can represent. */
+#define DCC_RTT_NUM_CHANNELS		1U
+
+/* Reported as the channel's buffer size: the channel is one word wide. */
+#define DCC_RTT_CHANNEL_SIZE		4U
+
+static int dcc_rtt_find_ctrl_block(struct target *target,
+		target_addr_t *address, size_t size, const char *id,
+		bool *found, void *user_data)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+
+	if (!is_armv7a(armv7a)) {
+		LOG_ERROR("dcc_rtt: target %s is not an ARMv7-A/R core",
+			target_name(target));
+		return ERROR_TARGET_INVALID;
+	}
+
+	/*
+	 * Nothing to search for. The channel is part of the debug unit, so it
+	 * is there whenever the debug unit is, and saying so immediately keeps
+	 * the generic layer from scanning target memory for a block that will
+	 * never appear.
+	 */
+	*found = true;
+	*address = armv7a->debug_base;
+
+	return ERROR_OK;
+}
+
+static int dcc_rtt_read_ctrl_block(struct target *target,
+		target_addr_t address, struct rtt_control *ctrl,
+		void *user_data)
+{
+	memset(ctrl, 0, sizeof(*ctrl));
+
+	ctrl->address = address;
+	strncpy(ctrl->id, "DCC", sizeof(ctrl->id) - 1);
+	ctrl->num_up_channels = DCC_RTT_NUM_CHANNELS;
+	ctrl->num_down_channels = DCC_RTT_NUM_CHANNELS;
+
+	return ERROR_OK;
+}
+
+static int dcc_rtt_read_channel_info(struct target *target,
+		const struct rtt_control *ctrl, unsigned int channel,
+		enum rtt_channel_type type, struct rtt_channel_info *info,
+		void *user_data)
+{
+	const char *name;
+
+	if (channel >= DCC_RTT_NUM_CHANNELS) {
+		info->size = 0;
+		return ERROR_OK;
+	}
+
+	name = (type == RTT_CHANNEL_TYPE_UP) ? "dcc.up" : "dcc.down";
+
+	if (info->name && info->name_length) {
+		strncpy(info->name, name, info->name_length - 1);
+		info->name[info->name_length - 1] = '\0';
+	}
+
+	info->size = DCC_RTT_CHANNEL_SIZE;
+	info->flags = 0;
+
+	return ERROR_OK;
+}
+
+/*
+ * Target requests read DBGDTRTX too, and neither reader can tell the other's
+ * words from its own, so only one of them may run on a target at a time.
+ */
+static int dcc_rtt_start(struct target *target, const struct rtt_control *ctrl,
+		void *user_data)
+{
+	if (target->dbg_msg_enabled) {
+		LOG_ERROR("dcc_rtt: debug messages are enabled on %s and read the "
+			"same register, run 'target_request debugmsgs disable' first",
+			target_name(target));
+		return ERROR_FAIL;
+	}
+
+	target_to_cortex_a(target)->dcc_rtt_active = true;
+
+	return ERROR_OK;
+}
+
+static int dcc_rtt_stop(struct target *target, void *user_data)
+{
+	target_to_cortex_a(target)->dcc_rtt_active = false;
+
+	return ERROR_OK;
+}
+
+/*
+ * Takes what the target has written and hands it to whoever is listening.
+ * Only the low byte of each word is carried, which is the shape the target
+ * side writes a console in: one character per transfer.
+ */
+static int dcc_rtt_read(struct target *target, const struct rtt_control *ctrl,
+		struct rtt_sink_list **sinks, size_t num_channels,
+		void *user_data)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	uint8_t buffer[DCC_RTT_READ_BATCH];
+	size_t length = 0;
+	uint32_t dscr;
+	int retval;
+
+	if (!num_channels || !sinks[0])
+		return ERROR_OK;
+
+	retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+			armv7a->debug_base + CPUDBG_DSCR, &dscr);
+	if (retval != ERROR_OK)
+		return retval;
+
+	while ((dscr & DSCR_DTR_TX_FULL) && (length < sizeof(buffer))) {
+		uint32_t data;
+
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DTRTX, &data);
+		if (retval != ERROR_OK)
+			return retval;
+
+		buffer[length] = (uint8_t)(data & 0xffU);
+		length++;
+
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DSCR, &dscr);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	for (struct rtt_sink_list *sink = sinks[0]; sink && length;
+			sink = sink->next)
+		sink->read(0, buffer, length, sink->user_data);
+
+	return ERROR_OK;
+}
+
+/*
+ * Hands bytes to the target one word at a time, waiting for it to take each
+ * one. Writing while the previous byte is still there would overwrite it,
+ * which RXfull reports.
+ *
+ * Only a running target is written to. A debugger passes its own operands
+ * through this same register when it reads or writes registers and memory,
+ * and clears whatever it finds there first, so a byte written to a halted
+ * core would be consumed by that rather than by the target's console. A byte
+ * the target has not taken when it halts goes the same way.
+ */
+static int dcc_rtt_write(struct target *target, struct rtt_control *ctrl,
+		unsigned int channel, const uint8_t *buffer, size_t *length,
+		void *user_data)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	size_t written = 0;
+	int retval = ERROR_OK;
+
+	if (!target_was_examined(target) || target->state != TARGET_RUNNING) {
+		LOG_WARNING("dcc_rtt: %s is not running, dropping %zu byte(s)",
+			target_name(target), *length);
+		*length = 0;
+		return ERROR_OK;
+	}
+
+	if (channel >= DCC_RTT_NUM_CHANNELS) {
+		*length = 0;
+		return ERROR_OK;
+	}
+
+	while (written < *length) {
+		uint32_t dscr;
+		int64_t deadline;
+		bool ready = false;
+
+		deadline = timeval_ms() + DCC_RTT_WRITE_TIMEOUT_MS;
+
+		do {
+			retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+					armv7a->debug_base + CPUDBG_DSCR, &dscr);
+			if (retval != ERROR_OK)
+				break;
+
+			if (!(dscr & DSCR_DTR_RX_FULL)) {
+				ready = true;
+				break;
+			}
+		} while (timeval_ms() < deadline);
+
+		if (retval != ERROR_OK)
+			break;
+
+		if (!ready) {
+			LOG_WARNING("dcc_rtt: target has not taken input for %d ms, dropping %zu byte(s)",
+				DCC_RTT_WRITE_TIMEOUT_MS, *length - written);
+			break;
+		}
+
+		retval = mem_ap_write_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DTRRX,
+				(uint32_t)buffer[written]);
+		if (retval != ERROR_OK)
+			break;
+
+		written++;
+	}
+
+	*length = written;
+
+	return retval;
+}
+
+COMMAND_HANDLER(handle_dcc_rtt_setup_command)
+{
+	struct target *target = get_current_target(CMD_CTX);
+	struct rtt_source source;
+	int retval;
+
+	if (CMD_ARGC != 0)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	/*
+	 * Swapping the source under a running session would leave the generic
+	 * layer polling with the old source's channels, and 'rtt start' would
+	 * not rebuild them because the session already counts as started.
+	 */
+	if (rtt_started()) {
+		command_print(CMD, "RTT is running, stop it with 'rtt stop' first");
+		return ERROR_FAIL;
+	}
+
+	source.find_cb = &dcc_rtt_find_ctrl_block;
+	source.read_cb = &dcc_rtt_read_ctrl_block;
+	source.read_channel_info = &dcc_rtt_read_channel_info;
+	source.start = &dcc_rtt_start;
+	source.stop = &dcc_rtt_stop;
+	source.read = &dcc_rtt_read;
+	source.write = &dcc_rtt_write;
+
+	retval = rtt_register_source(source, target);
+	if (retval != ERROR_OK)
+		return retval;
+
+	/*
+	 * The address and size describe where to search for a control block,
+	 * which this source does not do. The ID is still required to be a
+	 * non-empty string.
+	 */
+	return rtt_setup(0, 0, "DCC");
+}
+
+static const struct command_registration cortex_a_dcc_rtt_exec_handlers[] = {
+	{
+		.name = "setup",
+		.handler = handle_dcc_rtt_setup_command,
+		.mode = COMMAND_EXEC,
+		.help = "Use the CoreSight DCC as the RTT source for this "
+			"target, so that 'rtt start' and 'rtt server start' "
+			"carry the DCC instead of a control block in memory.",
+		.usage = "",
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
+static const struct command_registration cortex_a_dcc_rtt_command_handlers[] = {
+	{
+		.name = "dcc_rtt",
+		.mode = COMMAND_ANY,
+		.help = "DCC-backed RTT source command group",
+		.usage = "",
+		.chain = cortex_a_dcc_rtt_exec_handlers,
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
 static const struct command_registration cortex_a_command_handlers[] = {
 	{
 		.chain = arm_command_handlers,
 	},
 	{
 		.chain = armv7a_command_handlers,
+	},
+	{
+		.chain = cortex_a_dcc_rtt_command_handlers,
 	},
 	{
 		.chain = rtt_target_command_handlers,
@@ -3521,6 +3816,9 @@ static const struct command_registration cortex_r4_exec_command_handlers[] = {
 static const struct command_registration cortex_r4_command_handlers[] = {
 	{
 		.chain = arm_command_handlers,
+	},
+	{
+		.chain = cortex_a_dcc_rtt_command_handlers,
 	},
 	{
 		.chain = rtt_target_command_handlers,
