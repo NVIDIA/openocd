@@ -56,6 +56,7 @@
 #include "smp.h"
 #include <helper/bits.h>
 #include <helper/time_support.h>
+#include <helper/types.h>
 
 struct cortex_a_private_config {
 	struct mem_ap_private_config *mem_ap_pc;
@@ -2827,6 +2828,54 @@ static int cortex_a_write_buffer(struct target *target, target_addr_t address,
 	return ERROR_OK;
 }
 
+/**
+ * Fetch size 32-bit words of DCC data for the "debugmsg" ASCII/hex modes.
+ * Mirrors arm7_9_target_request_data(): the single-word "charmsg" mode never
+ * calls this, but target_request_debugmsgs_command() requires target_type's
+ * target_request_data to be non-NULL before it will enable *any* mode
+ * (handle_target_request_debugmsgs_command() in target_request.c), so this
+ * has to exist for charmsg to become reachable at all.
+ */
+static int cortex_a_target_request_data(struct target *target, uint32_t size,
+	uint8_t *buffer)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	uint32_t i;
+
+	for (i = 0; i < size; i++) {
+		uint32_t data;
+		uint32_t dscr;
+		int retval;
+		int64_t then;
+
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DSCR, &dscr);
+		if (retval != ERROR_OK)
+			return retval;
+
+		then = timeval_ms();
+		while (!(dscr & DSCR_DTR_TX_FULL)) {
+			retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+					armv7a->debug_base + CPUDBG_DSCR, &dscr);
+			if (retval != ERROR_OK)
+				return retval;
+			if (timeval_ms() > then + 1000) {
+				LOG_ERROR("Timeout waiting for dtr tx full");
+				return ERROR_FAIL;
+			}
+		}
+
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DTRTX, &data);
+		if (retval != ERROR_OK)
+			return retval;
+
+		h_u32_to_le(buffer + (i * 4), data);
+	}
+
+	return ERROR_OK;
+}
+
 static int cortex_a_handle_target_request(void *priv)
 {
 	struct target *target = priv;
@@ -3407,6 +3456,8 @@ struct target_type cortexa_target = {
 	.read_buffer = cortex_a_read_buffer,
 	.write_buffer = cortex_a_write_buffer,
 
+	.target_request_data = cortex_a_target_request_data,
+
 	.checksum_memory = arm_checksum_memory,
 	.blank_check_memory = arm_blank_check_memory,
 
@@ -3485,6 +3536,8 @@ struct target_type cortexr4_target = {
 
 	.read_memory = cortex_a_read_phys_memory,
 	.write_memory = cortex_a_write_phys_memory,
+
+	.target_request_data = cortex_a_target_request_data,
 
 	.checksum_memory = arm_checksum_memory,
 	.blank_check_memory = arm_blank_check_memory,

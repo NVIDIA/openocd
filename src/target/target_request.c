@@ -38,8 +38,18 @@ static int target_asciimsg(struct target *target, uint32_t length)
 {
 	char *msg = malloc(DIV_ROUND_UP(length + 1, 4) * 4);
 	struct debug_msg_receiver *c = target->dbgmsg;
+	int retval;
 
-	target->type->target_request_data(target, DIV_ROUND_UP(length, 4), (uint8_t *)msg);
+	if (!msg)
+		return ERROR_FAIL;
+
+	/* A payload that did not arrive in full is dropped rather than shown,
+	 * since the rest of the buffer holds whatever malloc() returned. */
+	retval = target->type->target_request_data(target, DIV_ROUND_UP(length, 4), (uint8_t *)msg);
+	if (retval != ERROR_OK) {
+		free(msg);
+		return retval;
+	}
 	msg[length] = 0;
 
 	LOG_DEBUG("%s", msg);
@@ -66,10 +76,18 @@ static int target_hexmsg(struct target *target, int size, uint32_t length)
 	int line_len;
 	struct debug_msg_receiver *c = target->dbgmsg;
 	uint32_t i;
+	int retval;
+
+	if (!data)
+		return ERROR_FAIL;
 
 	LOG_DEBUG("size: %i, length: %i", (int)size, (int)length);
 
-	target->type->target_request_data(target, DIV_ROUND_UP(length * size, 4), (uint8_t *)data);
+	retval = target->type->target_request_data(target, DIV_ROUND_UP(length * size, 4), (uint8_t *)data);
+	if (retval != ERROR_OK) {
+		free(data);
+		return retval;
+	}
 
 	line_len = 0;
 	for (i = 0; i < length; i++) {
@@ -125,10 +143,8 @@ int target_request(struct target *target, uint32_t request)
 			break;
 		case TARGET_REQ_DEBUGMSG:
 			if (((request & 0xff00) >> 8) == 0)
-				target_asciimsg(target, (request & 0xffff0000) >> 16);
-			else
-				target_hexmsg(target, (request & 0xff00) >> 8, (request & 0xffff0000) >> 16);
-			break;
+				return target_asciimsg(target, (request & 0xffff0000) >> 16);
+			return target_hexmsg(target, (request & 0xff00) >> 8, (request & 0xffff0000) >> 16);
 		case TARGET_REQ_DEBUGCHAR:
 			target_charmsg(target, (request & 0x00ff0000) >> 16);
 			break;
