@@ -57,6 +57,7 @@ static int aarch64_virt2phys(struct target *target,
 static int aarch64_read_cpu_memory(struct target *target,
 	uint64_t address, uint32_t size, uint32_t count, uint8_t *buffer);
 static int aarch64_enable_reset_catch(struct target *target, bool enable);
+static int aarch64_deassert_reset(struct target *target);
 
 static int aarch64_restore_system_control_reg(struct target *target)
 {
@@ -206,17 +207,19 @@ static int aarch64_init_debug_access(struct target *target)
 
 	retval = mem_ap_write_atomic_u32(armv8->arm.debug_ap,
 			armv8->debug_base + CPUV8_DBG_OSLAR, 0);
-	if (retval != ERROR_OK) {
-		LOG_DEBUG("Examine %s failed", "oslock");
-		return retval;
-	}
+	if (retval != ERROR_OK)
+		/* If we reached here the core exist but it could be in reset or
+		 * powered down. */
+		return ERROR_WAIT;
 
 	/* Clear Sticky Power Down status Bit in PRSR to enable access to
 	   the registers in the Core Power Domain */
 	retval = mem_ap_read_atomic_u32(armv8->arm.debug_ap,
 			armv8->debug_base + CPUV8_DBG_PRSR, &dummy);
 	if (retval != ERROR_OK)
-		return retval;
+		/* If we reached here the core exist but it could be in reset or
+		 * powered down. */
+		return ERROR_WAIT;
 
 	/*
 	 * Static CTI configuration:
@@ -538,39 +541,58 @@ static int aarch64_poll(struct target *target)
 	if ((retval != ERROR_OK) || ((prsr & 1) == 0)) {
 		/* core is off */
 		target->state = TARGET_RESET;
-	}	else if (halted) {
-		prev_target_state = target->state;
-		if (prev_target_state != TARGET_HALTED) {
-			enum target_debug_reason debug_reason = target->debug_reason;
+	}	else {
+		struct armv8_common *armv8 = target_to_armv8(target);
 
-			/* We have a halting debug event */
-			target->state = TARGET_HALTED;
-			LOG_DEBUG("Target %s halted", target_name(target));
-			retval = aarch64_debug_entry(target);
+		if ((prsr & PRSR_SPD) && ((armv8->features & ARMV8_FEAT_DOPD) == 0)) {
+			/* Core was powered down, we must re-init debug */
+			retval = aarch64_init_debug_access (target);
+			/* If debug cannot be setup none of what's below will work */
 			if (retval != ERROR_OK)
 				return retval;
-
-			if (target->smp)
-				update_halt_gdb(target, debug_reason);
-
-			if (arm_semihosting(target, &retval) != 0)
-				return retval;
-
-			switch (prev_target_state) {
-			case TARGET_RUNNING:
-			case TARGET_UNKNOWN:
-			case TARGET_RESET:
-				target_call_event_callbacks(target, TARGET_EVENT_HALTED);
-				break;
-			case TARGET_DEBUG_RUNNING:
-				target_call_event_callbacks(target, TARGET_EVENT_DEBUG_HALTED);
-				break;
-			default:
-				break;
-			}
 		}
-	} else
-		target->state = TARGET_RUNNING;
+		if ((prsr & PRSR_SR) && !(prsr & PRSR_RESET)) {
+			/* Note: this calls aarch64_poll() but SR will be cleared */
+			retval = aarch64_deassert_reset (target);
+			if (retval != ERROR_OK)
+				return retval;
+		} else if (halted) {
+			prev_target_state = target->state;
+			if (prev_target_state != TARGET_HALTED) {
+				enum target_debug_reason debug_reason = target->debug_reason;
+
+				/* We have a halting debug event */
+				target->state = TARGET_HALTED;
+				LOG_DEBUG("Target %s halted", target_name(target));
+				retval = aarch64_debug_entry(target);
+				if (retval != ERROR_OK)
+					return retval;
+
+				if (target->smp)
+					update_halt_gdb(target, debug_reason);
+
+				if (arm_semihosting(target, &retval) != 0)
+					return retval;
+
+				switch (prev_target_state) {
+				case TARGET_RUNNING:
+				case TARGET_UNKNOWN:
+				case TARGET_RESET:
+					target_call_event_callbacks(target, TARGET_EVENT_HALTED);
+					break;
+				case TARGET_DEBUG_RUNNING:
+					target_call_event_callbacks(target, TARGET_EVENT_DEBUG_HALTED);
+					break;
+				default:
+					break;
+				}
+			}
+		} else if (prsr & PRSR_RESET) {
+			target->state = TARGET_RESET;
+		} else {
+			target->state = TARGET_RUNNING;
+		}
+	}
 
 	return ERROR_OK;
 }
@@ -2067,17 +2089,10 @@ static int aarch64_deassert_reset(struct target *target)
 {
 	int retval;
 
-	LOG_DEBUG(" ");
-
-	/* be certain SRST is off */
-	adapter_deassert_reset();
+	LOG_DEBUG("Reset de-assertion for %s.", target_name(target));
 
 	if (!target_was_examined(target))
 		return ERROR_OK;
-
-	retval = aarch64_init_debug_access(target);
-	if (retval != ERROR_OK)
-		return retval;
 
 	retval = aarch64_poll(target);
 	if (retval != ERROR_OK)
@@ -2677,8 +2692,15 @@ static int aarch64_examine_first(struct target *target)
 	} else
 		armv8->debug_base = target->dbgbase;
 
-	LOG_DEBUG("Examining aarch64 target %s at 0x%" PRIx64 " on MEM-AP %s",
-						target_name(target), armv8->debug_base, mem_ap_get_name(armv8->arm.debug_ap));
+	/* Avoid being too verbose... */
+	if (target->retry_examine)
+		LOG_DEBUG_IO("Examining aarch64 target %s at 0x%" PRIx64 " on MEM-AP %s",
+									target_name(target), armv8->debug_base,
+									mem_ap_get_name(armv8->arm.debug_ap));
+	else
+		LOG_DEBUG("Examining aarch64 target %s at 0x%" PRIx64 " on MEM-AP %s",
+									target_name(target), armv8->debug_base,
+									mem_ap_get_name(armv8->arm.debug_ap));
 
 	/* Check if core exists and if it is powered up */
 	retval = mem_ap_read_atomic_u32(armv8->arm.debug_ap,
@@ -2688,12 +2710,17 @@ static int aarch64_examine_first(struct target *target)
 
 		/* Core not powered up ? Check CTI. */
 		retval = arm_cti_read_reg(pc->cti, CTI_DEVARCH, &cti_devarch);
-		LOG_DEBUG("Core %" PRId32 " is not powered up, CTIDEVARCH=0x%08x err=%d",
-							target->coreid, cti_devarch, retval);
 		if ((retval == ERROR_OK) && ((cti_devarch & 0xfff0ffff) == 0x47701A14)) {
-			/* CTI exists, core is asleep but kicking */
+			/* CTI exists, core is asleep but kicking, only print the message
+			 * on first try. */
+			if (!target->retry_examine)
+				LOG_DEBUG("Core %" PRId32 " is not powered up but CTI found, "
+									"CTIDEVARCH=0x%08x err=%d",	target->coreid, cti_devarch,
+									retval);
 			return ERROR_WAIT;
 		} else {
+			LOG_DEBUG("Core %" PRId32 " nor its CTI found: CTIDEVARCH=0x%08x err=%d",
+									target->coreid, cti_devarch, retval);
 			return ERROR_FAIL;
 		}
 	}

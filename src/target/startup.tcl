@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
 
 # Defines basic Tcl procs for OpenOCD target module
 
@@ -45,6 +46,26 @@ proc ocd_process_reset_inner { MODE } {
 		}
 	}
 
+	# Disable polling, during reset it is more likely to cause trouble than
+	# do the right thing and on systems with many cores it can make the many
+	# events generated to be extremely slow
+	# catch the call to poll as the polling code may fail (poll command with
+	# no args display the current setting AND calls target_poll())
+	catch {set pollres "[poll]"}
+	if { ! [info exists pollres] } {
+		echo "Warning: unable to retrieve poll command state, poll will not be disabled."
+		set current_poll "ignore"
+	} else {
+		regsub {[^:]+: ([onf]+).*} "$pollres" {\1} current_poll
+		if { ($current_poll != "on") && ($current_poll != "off") } {
+			echo "Warning: unable to parse and recognize poll command output: '$pollres', poll will not be disabled.";
+			set current_poll "ignore"
+		}
+	}
+	if { $current_poll != "ignore" } {
+		poll off
+	}
+
 	# Target event handlers *might* change which TAPs are enabled
 	# or disabled, so we fire all of them.  But don't issue any
 	# target "arp_*" commands, which may issue JTAG transactions,
@@ -60,49 +81,57 @@ proc ocd_process_reset_inner { MODE } {
 
 	# Use TRST or TMS/TCK operations to reset all the tap controllers.
 	# TAP reset events get reported; they might enable some taps.
-	init_reset $MODE
+	set err [ catch { init_reset $MODE } ]
+	if { $err } {
+		if { $current_poll != "ignore" } {
+			# Ignore a poll failure to avoid this error confusing the user
+			catch { poll $current_poll }
+		}
+		return -code error "init_reset failed, system not reset";
+	}
 
-	# Examine all targets on enabled taps.
-	foreach t $targets {
-		if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
-			$t invoke-event examine-start
-			set err [catch "$t arp_examine allow-defer"]
-			if { $err } {
-				$t invoke-event examine-fail
-			} else {
-				$t invoke-event examine-end
+	try {
+		# Examine all targets on enabled taps.
+		foreach t $targets {
+			if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
+				catch "$t arp_examine allow-defer"
 			}
 		}
-	}
 
-	# Assert SRST, and report the pre/post events.
-	# Note:  no target sees SRST before "pre" or after "post".
-	foreach t $targets {
-		$t invoke-event reset-assert-pre
-	}
-	foreach t $targets {
-		# C code needs to know if we expect to 'halt'
-		if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
-			$t arp_reset assert $halt
+		# Assert SRST, and report the pre/post events.
+		# Note:  no target sees SRST before "pre" or after "post".
+		foreach t $targets {
+			$t invoke-event reset-assert-pre
 		}
-	}
-	foreach t $targets {
-		$t invoke-event reset-assert-post
-	}
+		foreach t $targets {
+			# C code needs to know if we expect to 'halt'
+			if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
+				$t arp_reset assert $halt
+			}
+		}
+		foreach t $targets {
+			$t invoke-event reset-assert-post
+		}
 
-	# Now de-assert SRST, and report the pre/post events.
-	# Note:  no target sees !SRST before "pre" or after "post".
-	foreach t $targets {
-		$t invoke-event reset-deassert-pre
-	}
-	foreach t $targets {
-		# Again, de-assert code needs to know if we 'halt'
-		if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
-			$t arp_reset deassert $halt
+		# Now de-assert SRST, and report the pre/post events.
+		# Note:  no target sees !SRST before "pre" or after "post".
+		foreach t $targets {
+			$t invoke-event reset-deassert-pre
 		}
-	}
-	foreach t $targets {
-		$t invoke-event reset-deassert-post
+		foreach t $targets {
+			# Again, de-assert code needs to know if we 'halt'
+			if {![using_jtag] || [jtag tapisenabled [$t cget -chain-position]]} {
+				$t arp_reset deassert $halt
+			}
+		}
+		foreach t $targets {
+			$t invoke-event reset-deassert-post
+		}
+	} finally {
+		# Re-enable polling
+		if { $current_poll != "ignore" } {
+			poll $current_poll
+		}
 	}
 
 	# Pass 1 - Now wait for any halt (requested as part of reset
@@ -121,13 +150,9 @@ proc ocd_process_reset_inner { MODE } {
 					continue
 				}
 				# try to re-examine or target state will be unknown
-				$t invoke-event examine-start
 				set err [catch "$t arp_examine allow-defer"]
 				if { $err } {
-					$t invoke-event examine-fail
 					return -code error [format "TARGET: %s - Not examined" $t]
-				} else {
-					$t invoke-event examine-end
 				}
 			}
 

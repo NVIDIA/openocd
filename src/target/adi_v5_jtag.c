@@ -12,7 +12,9 @@
  *
  *   Copyright (C) 2009-2010 by David Brownell
  *
- *   Copyright (C) 2020-2021, Ampere Computing LLC                              *
+ *   Copyright (C) 2020-2021, Ampere Computing LLC
+ *
+ *   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
  ***************************************************************************/
 
 /**
@@ -356,7 +358,7 @@ static int adi_jtag_dp_scan_u32(struct adiv5_dap *dap,
 
 	/* No need to change SELECT or RDBUFF as they are not banked */
 	if (instr == JTAG_DP_DPACC && reg_addr != DP_SELECT && reg_addr != DP_RDBUFF &&
-			sel != (dap->select & 0xf)) {
+			((sel != (dap->select & 0xf)) || (dap->select == DP_SELECT_INVALID))) {
 		if (dap->select != DP_SELECT_INVALID)
 			sel |= dap->select & ~0xfull;
 		dap->select = sel;
@@ -445,7 +447,12 @@ static int jtagdp_overrun_check(struct adiv5_dap *dap)
 			found_wait = 1;
 			break;
 		} else {
-			LOG_ERROR("Invalid ACK (%1x) in DAP response", el->ack);
+			if (dap->do_reconnect) {
+				/* If we are attempting to reconnect this is expected */
+				LOG_DEBUG("Invalid ACK (%1x) in DAP response", el->ack);
+			} else {
+				LOG_ERROR("Invalid ACK (%1x) in DAP response", el->ack);
+			}
 			log_dap_cmd(dap, "ERR", el);
 			retval = ERROR_JTAG_DEVICE_ERROR;
 			goto done;
@@ -651,14 +658,24 @@ static int jtagdp_transaction_endcheck(struct adiv5_dap *dap)
 	/* Check for STICKYERR */
 	if (ctrlstat & SSTICKYERR) {
 		LOG_DEBUG("jtag-dp: CTRL/STAT 0x%" PRIx32, ctrlstat);
-		/* Check power to debug regions */
-		pwrmask = CDBGPWRUPREQ | CDBGPWRUPACK | CSYSPWRUPREQ;
-		if (!dap->ignore_syspwrupack)
-			pwrmask |= CSYSPWRUPACK;
-		if ((ctrlstat & pwrmask) != pwrmask) {
-			LOG_WARNING("Debug regions are unpowered, an unexpected reset might have happened");
-			dap->do_reconnect = true;
-			transport_set_connected(get_current_transport(), false);
+		/* No point in doing this over and over until we re-connected */
+		if (!dap->do_reconnect) {
+			if (ctrlstat == 0xffffffff) {
+				/* Port is in reset */
+				LOG_WARNING("Detected reset transition, re-connecting");
+				dap->do_reconnect = true;
+				transport_set_connected(get_current_transport(), false);
+			} else {
+				/* Check power to debug regions */
+				pwrmask = CDBGPWRUPREQ | CDBGPWRUPACK | CSYSPWRUPREQ;
+				if (!dap->ignore_syspwrupack)
+					pwrmask |= CSYSPWRUPACK;
+				if ((ctrlstat & pwrmask) != pwrmask) {
+					LOG_WARNING("Debug regions are unpowered, an unexpected reset might have happened");
+					dap->do_reconnect = true;
+					transport_set_connected(get_current_transport(), false);
+				}
+			}
 		}
 
 		if (ctrlstat & SSTICKYERR)
@@ -685,7 +702,9 @@ static int jtagdp_transaction_endcheck(struct adiv5_dap *dap)
 
 static int jtag_connect(struct adiv5_dap *dap)
 {
+	dap->jtag_connect_in_progress = true;
 	int retval = dap_dp_init(dap);
+	dap->jtag_connect_in_progress = false;
 	if (retval == ERROR_OK) {
 		transport_set_connected(get_current_transport(), true);
 	}
@@ -696,8 +715,15 @@ static int jtag_check_reconnect(struct adiv5_dap *dap)
 {
 	int ret = ERROR_OK;
 
-	if (dap->do_reconnect) {
-		ret = jtag_connect(dap);
+	if (dap->do_reconnect && !dap->jtag_connect_in_progress) {
+		/* If we need to reconnect, it is unlikely that the current JTAG SM state
+		 * matches the TAP and JTAG driver internal trackers, to fix that we
+		 * force a TAP reset */
+		ret = jtag_add_statemove(TAP_RESET);
+		if (ret == ERROR_OK)
+			ret = jtag_execute_queue();
+		if (ret == ERROR_OK)
+			ret = jtag_connect(dap);
 		if (ret == ERROR_OK)
 			transport_call_event_callbacks(get_current_transport(),
 																			TRANSPORT_EVENT_RECONNECTED);
@@ -733,6 +759,9 @@ static int jtag_dp_q_read(struct adiv5_dap *dap, unsigned reg,
 	int retval = jtag_limit_queue_size(dap);
 	if (retval != ERROR_OK)
 		return retval;
+	retval = jtag_check_reconnect(dap);
+	if (retval != ERROR_OK)
+		return retval;
 
 	retval =  adi_jtag_dp_scan_u32(dap, JTAG_DP_DPACC, reg,
 			DPAP_READ, 0, dap->last_read, 0, NULL);
@@ -744,6 +773,9 @@ static int jtag_dp_q_write(struct adiv5_dap *dap, unsigned reg,
 		uint32_t data)
 {
 	int retval = jtag_limit_queue_size(dap);
+	if (retval != ERROR_OK)
+		return retval;
+	retval = jtag_check_reconnect(dap);
 	if (retval != ERROR_OK)
 		return retval;
 

@@ -18,7 +18,6 @@
  *   Copyright (C) 2019-2021, Ampere Computing LLC                         *
  *                                                                         *
  *   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES                    *
- *   Remi Machet - rmachet@nvidia.com                                      *
  ***************************************************************************/
 
 /**
@@ -624,8 +623,20 @@ int dap_dp_init(struct adiv5_dap *dap)
 
 	LOG_DEBUG("%s", adiv5_dap_name(dap));
 
-	dap->do_reconnect = false;
 	dap_invalidate_cache(dap);
+
+	/*
+	 * This write operation clears the sticky error bits in jtag mode only and
+	 * is ignored in swd mode.
+	 */
+	retval = dap_queue_dp_write(dap, DP_CTRL_STAT, SSTICKYERR | SSTICKYORUN
+																| SSTICKYCMP);
+	if (retval != ERROR_OK)
+		return retval;
+
+	retval = dap_run(dap);
+	if (retval != ERROR_OK)
+		return retval;
 
 	retval = dap_queue_dp_read(dap, DP_DLPIDR, &dlpidr);
 	if (retval != ERROR_OK)
@@ -655,12 +666,10 @@ int dap_dp_init(struct adiv5_dap *dap)
 	dap->dp_ctrl_stat = CDBGPWRUPREQ | CSYSPWRUPREQ;
 
 	/*
-	 * This write operation clears the sticky error bits in jtag mode only and
-	 * is ignored in swd mode. It also powers-up system and debug domains in
+	 * This write operation powers-up system and debug domains in
 	 * both jtag and swd modes, if not done before.
 	 */
-	retval = dap_queue_dp_write(dap, DP_CTRL_STAT, dap->dp_ctrl_stat | SSTICKYERR
-																| SSTICKYORUN | SSTICKYCMP);
+	retval = dap_queue_dp_write(dap, DP_CTRL_STAT, dap->dp_ctrl_stat);
 	if (retval != ERROR_OK)
 		return retval;
 
@@ -706,6 +715,8 @@ int dap_dp_init(struct adiv5_dap *dap)
 	if (retval != ERROR_OK)
 		return retval;
 
+	/* If init is successful clear reconnect, otherwise try until it succeeds */
+	dap->do_reconnect = false;
 	return retval;
 }
 
@@ -726,8 +737,6 @@ int dap_dp_init_or_reconnect(struct adiv5_dap *dap)
 	 * the sticky error bit.
 	 */
 	dap->dp_ctrl_stat = CDBGPWRUPREQ | CSYSPWRUPREQ;
-
-	dap->do_reconnect = false;
 
 	dap_dp_read_atomic(dap, DP_CTRL_STAT, NULL);
 	if (dap->do_reconnect) {

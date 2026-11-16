@@ -1895,7 +1895,7 @@ int adapter_assert_reset(void)
 			   transport_is_swim())
 		return adapter_system_reset(1);
 	else if (get_current_transport())
-		LOG_ERROR("reset is not supported on %s",
+		LOG_DEBUG("reset is ignored on %s",
 			get_current_transport()->name);
 	else
 		LOG_ERROR("transport is not selected");
@@ -1912,7 +1912,7 @@ int adapter_deassert_reset(void)
 			   transport_is_swim())
 		return adapter_system_reset(0);
 	else if (get_current_transport())
-		LOG_ERROR("reset is not supported on %s",
+		LOG_DEBUG("reset is ignored on %s",
 			get_current_transport()->name);
 	else
 		LOG_ERROR("transport is not selected");
