@@ -206,6 +206,7 @@ static int dpmv8_exec_opcode(struct arm_dpm *dpm,
 
 	/* Wait for InstrCompl bit to be set */
 	long long then = timeval_ms();
+	int retries = 0;
 	while ((dscr & DSCR_ITE) == 0) {
 		retval = mem_ap_read_atomic_u32(armv8->arm.debug_ap,
 				armv8->debug_base + CPUV8_DBG_DSCR, &dscr);
@@ -213,7 +214,11 @@ static int dpmv8_exec_opcode(struct arm_dpm *dpm,
 			LOG_ERROR("Could not read DSCR register, opcode = 0x%08" PRIx32, opcode);
 			return retval;
 		}
-		if (timeval_ms() > then + 1000) {
+		retries++;
+		/* On a busy system a wall clock based timeout can trigger before we had a
+		 * chance to do more than a few accesses, add a minimum number of
+		 * retries. */
+		if ((timeval_ms() > then + 1000) && (retries >= 10)) {
 			LOG_ERROR("Timeout waiting for aarch64_exec_opcode");
 			return ERROR_FAIL;
 		}
@@ -228,6 +233,7 @@ static int dpmv8_exec_opcode(struct arm_dpm *dpm,
 		return retval;
 
 	then = timeval_ms();
+	retries = 0;
 	do {
 		retval = mem_ap_read_atomic_u32(armv8->arm.debug_ap,
 				armv8->debug_base + CPUV8_DBG_DSCR, &dscr);
@@ -235,7 +241,11 @@ static int dpmv8_exec_opcode(struct arm_dpm *dpm,
 			LOG_ERROR("Could not read DSCR register");
 			return retval;
 		}
-		if (timeval_ms() > then + 1000) {
+		retries++;
+		/* On a busy system a wall clock based timeout can trigger before we had a
+		 * chance to do more than a few accesses, add a minimum number of
+		 * retries. */
+		if ((timeval_ms() > then + 1000) && (retries >= 10)) {
 			LOG_ERROR("Timeout waiting for aarch64_exec_opcode");
 			return ERROR_FAIL;
 		}
