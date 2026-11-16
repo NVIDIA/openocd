@@ -3631,10 +3631,21 @@ static int dcc_rtt_read(struct target *target, const struct rtt_control *ctrl,
 	if (!num_channels || !sinks[0])
 		return ERROR_OK;
 
+	/*
+	 * A target that is resetting, powered down or not yet examined cannot
+	 * answer. Reporting that as an error would end the console rather than
+	 * interrupt it, because rtt.c unregisters its polling callback for good
+	 * the first time a read fails. Deliver whatever arrived and leave the
+	 * rest to the next poll, so a target reset costs the bytes in flight
+	 * instead of the connection.
+	 */
+	if (!target_was_examined(target))
+		return ERROR_OK;
+
 	retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 			armv7a->debug_base + CPUDBG_DSCR, &dscr);
 	if (retval != ERROR_OK)
-		return retval;
+		goto deliver;
 
 	while ((dscr & DSCR_DTR_TX_FULL) && (length < sizeof(buffer))) {
 		uint32_t data;
@@ -3642,7 +3653,7 @@ static int dcc_rtt_read(struct target *target, const struct rtt_control *ctrl,
 		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 				armv7a->debug_base + CPUDBG_DTRTX, &data);
 		if (retval != ERROR_OK)
-			return retval;
+			goto deliver;
 
 		buffer[length] = (uint8_t)(data & 0xffU);
 		length++;
@@ -3650,8 +3661,12 @@ static int dcc_rtt_read(struct target *target, const struct rtt_control *ctrl,
 		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 				armv7a->debug_base + CPUDBG_DSCR, &dscr);
 		if (retval != ERROR_OK)
-			return retval;
+			goto deliver;
 	}
+
+deliver:
+	if (retval != ERROR_OK)
+		LOG_DEBUG("dcc rtt: debug port unreadable, waiting for the next poll");
 
 	for (struct rtt_sink_list *sink = sinks[0]; sink && length;
 			sink = sink->next)
