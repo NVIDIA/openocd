@@ -1441,7 +1441,8 @@ cswp_send_mem_req(cswp_conn_t* conn, mem_req_info* req_info, bool is_read) {
 					conn->reconnect = true;
 				return cswp_set_conn_last_error(conn, retval);
 			} else if (bytes_read != size) {
-				LOG_DEBUG("CSWP server returned %zuB, expected %zuB",	bytes_read, size);
+				LOG_DEBUG("CSWP server returned %zuB, expected %" PRIu64 "B",
+									bytes_read, size);
 				return ERROR_FAIL;
 			}
 		} else {
