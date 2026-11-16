@@ -643,6 +643,22 @@ static const struct reg_arch_type arm_reg_type = {
 	.set = armv4_5_set_core_reg,
 };
 
+/*
+ * How many entries arm_get_gdb_reg_list() gives the core registers, which is
+ * also the GDB number of the first floating point register after them.
+ */
+static unsigned int arm_gdb_num_core_regs(const struct arm *arm)
+{
+	switch (arm->core_type) {
+	case ARM_CORE_TYPE_SEC_EXT:
+		return 51;
+	case ARM_CORE_TYPE_VIRT_EXT:
+		return 53;
+	default:
+		return 48;
+	}
+}
+
 struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm)
 {
 	int num_regs = ARRAY_SIZE(arm_core_regs);
@@ -731,7 +747,10 @@ struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm)
 		reg_arch_info[i].arm = arm;
 
 		reg_list[i].name = arm_vfp_v3_regs[j].name;
-		reg_list[i].number = arm_vfp_v3_regs[j].id;
+		/* The target description hands GDB this number, and the p and P
+		 * packets index arm_get_gdb_reg_list()'s list by it, which places
+		 * the floating point registers straight after the core ones. */
+		reg_list[i].number = arm_gdb_num_core_regs(arm) + j;
 		reg_list[i].size = arm_vfp_v3_regs[j].bits;
 		reg_list[i].value = reg_arch_info[i].value;
 		reg_list[i].type = &arm_reg_type;
@@ -750,6 +769,19 @@ struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm)
 
 		cache->num_regs++;
 	}
+
+	/*
+	 * The core register loop leaves a hole for each register this core type
+	 * does not expose. Those are the last entries of arm_core_regs[], so
+	 * counting only what was filled leaves a core without floating point
+	 * registers exactly as it was. The floating point registers sit past
+	 * the holes, so on a core that has them num_regs has to span the holes
+	 * as well, or they are out of reach by name and by number. calloc() left
+	 * each hole with exist == false, which every consumer of the cache
+	 * checks before reading the rest of an entry.
+	 */
+	if (num_regs > num_core_regs)
+		cache->num_regs = num_regs;
 
 	arm->pc = reg_list + 15;
 	arm->cpsr = reg_list + ARMV4_5_CPSR;
@@ -1290,16 +1322,7 @@ int arm_get_gdb_reg_list(struct target *target,
 		return ERROR_OK;
 
 	case REG_CLASS_ALL:
-		switch (arm->core_type) {
-			case ARM_CORE_TYPE_SEC_EXT:
-				*reg_list_size = 51;
-				break;
-			case ARM_CORE_TYPE_VIRT_EXT:
-				*reg_list_size = 53;
-				break;
-			default:
-				*reg_list_size = 48;
-		}
+		*reg_list_size = arm_gdb_num_core_regs(arm);
 		unsigned int list_size_core = *reg_list_size;
 		if (arm->arm_vfp_version == ARM_VFP_V3)
 			*reg_list_size += 33;
