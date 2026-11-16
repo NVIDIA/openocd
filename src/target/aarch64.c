@@ -41,7 +41,7 @@ struct aarch64_private_config {
 };
 
 static int aarch64_poll(struct target *target);
-static int aarch64_debug_entry(struct target *target);
+static int aarch64_debug_entry(struct target *target, uint32_t prsr);
 static int aarch64_restore_context(struct target *target, bool bpwp);
 static int aarch64_set_breakpoint(struct target *target,
 	struct breakpoint *breakpoint, uint8_t matchmode);
@@ -57,6 +57,7 @@ static int aarch64_virt2phys(struct target *target,
 static int aarch64_read_cpu_memory(struct target *target,
 	uint64_t address, uint32_t size, uint32_t count, uint8_t *buffer);
 static int aarch64_enable_reset_catch(struct target *target, bool enable);
+static int aarch64_clear_reset_catch(struct target *target);
 static int aarch64_deassert_reset(struct target *target);
 
 static int aarch64_restore_system_control_reg(struct target *target)
@@ -205,13 +206,6 @@ static int aarch64_init_debug_access(struct target *target)
 
 	LOG_DEBUG("%s", target_name(target));
 
-	retval = mem_ap_write_atomic_u32(armv8->arm.debug_ap,
-			armv8->debug_base + CPUV8_DBG_OSLAR, 0);
-	if (retval != ERROR_OK)
-		/* If we reached here the core exist but it could be in reset or
-		 * powered down. */
-		return ERROR_WAIT;
-
 	/* Clear Sticky Power Down status Bit in PRSR to enable access to
 	   the registers in the Core Power Domain */
 	retval = mem_ap_read_atomic_u32(armv8->arm.debug_ap,
@@ -345,8 +339,6 @@ static int aarch64_prepare_halt_smp(struct target *target, bool exc_target, stru
 
 		/* open the gate for channel 0 to let HALT requests pass to the CTM */
 		retval = arm_cti_ungate_channel(armv8->cti, 0);
-		if (retval == ERROR_OK)
-			retval = aarch64_set_dscr_bits(curr, DSCR_HDE, DSCR_HDE);
 		if (retval != ERROR_OK)
 			break;
 
@@ -372,11 +364,6 @@ static int aarch64_halt_one(struct target *target, enum halt_mode mode)
 	struct armv8_common *armv8 = target_to_armv8(target);
 
 	LOG_DEBUG("%s", target_name(target));
-
-	/* allow Halting Debug Mode */
-	retval = aarch64_set_dscr_bits(target, DSCR_HDE, DSCR_HDE);
-	if (retval != ERROR_OK)
-		return retval;
 
 	/* trigger an event on channel 0, this outputs a halt request to the PE */
 	retval = arm_cti_pulse_channel(armv8->cti, 0);
@@ -425,17 +412,21 @@ static int aarch64_halt_smp(struct target *target, bool exc_target)
 
 		foreach_smp_target(head, target->smp_targets) {
 			int halted;
+			uint32_t prsr;
 
 			curr = head->target;
 
-			if (!target_was_examined(curr))
+			/* Skip cores that are not detected thus won't stop and the ones already
+			 * found as stopped */
+			if (!target_was_examined(curr) || (curr->debug_reason == DBG_REASON_DBGRQ))
 				continue;
 
-			retval = aarch64_check_state_one(curr, PRSR_HALT, PRSR_HALT, &halted, NULL);
+			retval = aarch64_check_state_one(curr, PRSR_HALT, PRSR_HALT, &halted, &prsr);
 			if (retval != ERROR_OK || !halted) {
-				/* If PE is in reset we set the reset catch and assume it will stop
-				   when woken up, or stay alseep. */
-				if (curr->state == TARGET_RESET) {
+				/* If PE is in reset, off or not responding we set the reset catch and
+				   assume it will stop when woken up, or stay alseep. Do not use state
+				   here because during a stop it can be pretty stale. */
+				if ((retval != ERROR_OK) || ((prsr & (PRSR_RESET | PRSR_PU)) != PRSR_PU)) {
 					aarch64_enable_reset_catch(curr, true);
 				} else if (all_halted) {
 					all_halted = false;
@@ -531,16 +522,19 @@ static int update_halt_gdb(struct target *target, enum target_debug_reason debug
 
 static int aarch64_poll(struct target *target)
 {
-	enum target_state prev_target_state;
+	enum target_state prev_target_state = target->state;
 	int retval = ERROR_OK;
 	int halted = 0;
 	uint32_t prsr = 0;
 
 	retval = aarch64_check_state_one(target,
 				PRSR_HALT, PRSR_HALT, &halted, &prsr);
-	if ((retval != ERROR_OK) || ((prsr & 1) == 0)) {
-		/* core is off */
+	if ((retval != ERROR_OK) || ((prsr & PRSR_PU) == 0)) {
+		/* core is off or in reset */
 		target->state = TARGET_RESET;
+		/* Do not override a reset catch */
+		if (target->debug_reason != DBG_REASON_RST_CATCH)
+			target->debug_reason = DBG_REASON_NOTHALTED;
 	}	else {
 		struct armv8_common *armv8 = target_to_armv8(target);
 
@@ -557,14 +551,13 @@ static int aarch64_poll(struct target *target)
 			if (retval != ERROR_OK)
 				return retval;
 		} else if (halted) {
-			prev_target_state = target->state;
 			if (prev_target_state != TARGET_HALTED) {
 				enum target_debug_reason debug_reason = target->debug_reason;
 
 				/* We have a halting debug event */
 				target->state = TARGET_HALTED;
 				LOG_DEBUG("Target %s halted", target_name(target));
-				retval = aarch64_debug_entry(target);
+				retval = aarch64_debug_entry(target, prsr);
 				if (retval != ERROR_OK)
 					return retval;
 
@@ -589,8 +582,39 @@ static int aarch64_poll(struct target *target)
 			}
 		} else if (prsr & PRSR_RESET) {
 			target->state = TARGET_RESET;
-		} else {
+			/* Do not override a reset catch */
+			if (target->debug_reason != DBG_REASON_RST_CATCH)
+				target->debug_reason = DBG_REASON_NOTHALTED;
+			switch (prev_target_state) {
+			case TARGET_UNKNOWN:
+			case TARGET_RUNNING:
+			case TARGET_HALTED:
+			case TARGET_DEBUG_RUNNING:
+				target_call_event_callbacks(target, TARGET_EVENT_RESET_INIT);
+				break;
+			case TARGET_RESET:
+				break;
+			case TARGET_DISABLED:
+				assert(0);	/* Not supposed to happen */
+			}
+		} else if ((prev_target_state != TARGET_RUNNING)
+				&& (prev_target_state != TARGET_DEBUG_RUNNING)) {
 			target->state = TARGET_RUNNING;
+			target->debug_reason = DBG_REASON_NOTHALTED;
+			switch (prev_target_state) {
+			case TARGET_UNKNOWN:
+				break;
+			case TARGET_HALTED:
+				target_call_event_callbacks(target, TARGET_EVENT_RESUMED);
+				break;
+			case TARGET_RESET:
+				target_call_event_callbacks(target, TARGET_EVENT_RESET_END);
+				break;
+			case TARGET_RUNNING:
+			case TARGET_DEBUG_RUNNING:
+			case TARGET_DISABLED:
+				assert(0);	/* Not supposed to happen */
+			}
 		}
 	}
 
@@ -952,7 +976,7 @@ static int aarch64_resume(struct target *target, int current,
 			bool all_resumed = true;
 
 			foreach_smp_target(head, target->smp_targets) {
-				uint32_t prsr;
+				uint32_t prsr = 0;
 				int resumed;
 
 				curr = head->target;
@@ -964,6 +988,8 @@ static int aarch64_resume(struct target *target, int current,
 						PRSR_SDR, PRSR_SDR, &resumed, &prsr);
 				if (retval != ERROR_OK || (!resumed && (prsr & PRSR_HALT))) {
 					if (all_resumed) {
+						LOG_DEBUG("Waiting on %s to resume: retval=%d prsr=0x%08x",
+												target_name(curr), retval, prsr);
 						all_resumed = false;
 						first_not_resumed = curr;
 					}
@@ -1027,13 +1053,24 @@ static int aarch64_resume(struct target *target, int current,
 	return ERROR_OK;
 }
 
-static int aarch64_debug_entry(struct target *target)
+static int aarch64_debug_entry(struct target *target, uint32_t prsr)
 {
 	int retval = ERROR_OK;
 	struct armv8_common *armv8 = target_to_armv8(target);
 	struct arm_dpm *dpm = &armv8->dpm;
 	enum arm_state core_state;
 	uint32_t dscr;
+
+	/* The core may have been stopped under the OS lock, in which case we
+	 * cannot access anything until we turned it off. */
+	if (prsr & PRSR_OSLK) {
+		retval = mem_ap_write_atomic_u32(armv8->arm.debug_ap,
+																			armv8->debug_base + CPUV8_DBG_OSLAR, 0);
+		if (retval != ERROR_OK) {
+			LOG_ERROR("%s: unable to release OS lock", target_name(target));
+			return retval;
+		}
+	}
 
 	/* make sure to clear all sticky errors */
 	retval = mem_ap_write_atomic_u32(armv8->arm.debug_ap,
@@ -1043,6 +1080,9 @@ static int aarch64_debug_entry(struct target *target)
 				armv8->debug_base + CPUV8_DBG_DSCR, &dscr);
 	if (retval == ERROR_OK)
 		retval = arm_cti_ack_events(armv8->cti, CTI_TRIG(HALT));
+	/* Clear RCE */
+	if (retval == ERROR_OK)
+		aarch64_enable_reset_catch(target, false);
 
 	if (retval != ERROR_OK)
 		return retval;
@@ -1086,6 +1126,13 @@ static int aarch64_debug_entry(struct target *target)
 		}
 
 		armv8->dpm.wp_addr = edwar;
+	}
+
+	/* If we stopped due to reset catch we ack it */
+	if (target->debug_reason == DBG_REASON_RST_CATCH) {
+		retval = aarch64_clear_reset_catch(target);
+		if (retval != ERROR_OK)
+			return retval;
 	}
 
 	retval = armv8_dpm_read_current_registers(&armv8->dpm);
@@ -1960,6 +2007,10 @@ static int aarch64_enable_reset_catch(struct target *target, bool enable)
 	struct armv8_common *armv8 = target_to_armv8(target);
 	int retval;
 
+	/* If already enabled we skip re-enabling. Keeping the disable path just in
+	 * case */
+	if (enable && (target->debug_reason == DBG_REASON_RST_CATCH))
+		return ERROR_OK;
 	if (armv8->features & ARMV8_FEAT_DOPD) {
 		uint32_t devctl;
 
@@ -1990,6 +2041,14 @@ static int aarch64_enable_reset_catch(struct target *target, bool enable)
 		retval = mem_ap_write_atomic_u32(armv8->arm.debug_ap,
 				armv8->debug_base + CPUV8_DBG_EDECR, edecr);
 	}
+	if (retval != ERROR_OK)
+		return retval;
+
+	/* Update debug reason */
+	if (enable)
+		target->debug_reason = DBG_REASON_RST_CATCH;
+	else if (target->state != TARGET_HALTED)
+		target->debug_reason = DBG_REASON_NOTHALTED;
 	return retval;
 }
 
@@ -2057,6 +2116,7 @@ static int aarch64_assert_reset(struct target *target)
 				if (retval != ERROR_OK)
 					LOG_WARNING("%s: Error enabling Reset Catch debug event; the CPU will not halt immediately after reset!",
 							target_name(target));
+
 			} else {
 				LOG_WARNING("%s: Target not examined, will not halt immediately after reset!",
 						target_name(target));
@@ -2951,6 +3011,14 @@ static int aarch64_virt2phys(struct target *target, target_addr_t virt,
 	return armv8_mmu_translate_va_pa(target, virt, phys, 1);
 }
 
+static int aarch64_disable(struct target *target)
+{
+	struct armv8_common *armv8 = target_to_armv8(target);
+
+	/* All we need here is to disable the CTI */
+	return arm_cti_enable(armv8->cti, false);
+}
+
 /*
  * private target configuration items
  */
@@ -3674,6 +3742,7 @@ struct target_type aarch64_target = {
 	.init_target = aarch64_init_target,
 	.deinit_target = aarch64_deinit_target,
 	.examine = aarch64_examine,
+	.disable = aarch64_disable,
 
 	.read_phys_memory = aarch64_read_phys_memory,
 	.write_phys_memory = aarch64_write_phys_memory,

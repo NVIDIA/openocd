@@ -1664,10 +1664,10 @@ cswp_mem_ap_read(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 
 	if (retval != ERROR_OK) {
 		if (retval == ERROR_CHECK_LAST_CSWPERR)
-			LOG_DEBUG("CSWP read failed at 0x%" PRIx64 ": %s", address,
+			LOG_DEBUG_IO("CSWP read failed at 0x%" PRIx64 ": %s", address,
 								cswp_get_conn_last_error(conn));
 		else
-			LOG_DEBUG("CSWP read failed at 0x%" PRIx64 ": %d", address, retval);
+			LOG_DEBUG_IO("CSWP read failed at 0x%" PRIx64 ": %d", address, retval);
 		return ERROR_FAIL;
 	}
 
@@ -1748,10 +1748,10 @@ cswp_mem_ap_write(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 
 	if (retval != ERROR_OK) {
 		if (retval == ERROR_CHECK_LAST_CSWPERR)
-			LOG_DEBUG("CSWP write failed at 0x%" PRIx64 ": %s", address,
+			LOG_DEBUG_IO("CSWP write failed at 0x%" PRIx64 ": %s", address,
 								cswp_get_conn_last_error(conn));
 		else
-			LOG_DEBUG("CSWP write failed at 0x%" PRIx64 ": %d", address, retval);
+			LOG_DEBUG_IO("CSWP write failed at 0x%" PRIx64 ": %d", address, retval);
 		return ERROR_FAIL;
 	}
 

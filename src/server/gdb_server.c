@@ -150,6 +150,7 @@ static int gdb_last_signal(struct target *target)
 {
 	switch (target->debug_reason) {
 		case DBG_REASON_DBGRQ:
+		case DBG_REASON_RST_CATCH:
 			return 0x2;		/* SIGINT */
 		case DBG_REASON_BREAKPOINT:
 		case DBG_REASON_WATCHPOINT:
@@ -2653,6 +2654,8 @@ static int gdb_generate_thread_list(struct target *target, char **thread_list_ou
 		   "<threads>\n");
 
 	if (rtos) {
+		/* Make sure list is up to date, for example if user called halt manually */
+		rtos_update_threads(target);
 		for (int i = 0; i < rtos->thread_count; i++) {
 			struct thread_detail *thread_detail = &rtos->thread_details[i];
 
@@ -3706,7 +3709,10 @@ static int gdb_input_inner(struct connection *connection)
 		}
 
 		if (gdb_con->ctrl_c) {
-			if (target->state == TARGET_RUNNING) {
+			/* We try to stop if target is not already halted to avoid a confusing
+			 * state like UNKNOWN or RESET preventing us from stopping. This is
+			 * especially important on SMP targets. */
+			if (target->state != TARGET_HALTED) {
 				struct target *t = target;
 				if (target->rtos)
 					target->rtos->gdb_target_for_threadid(connection, target->rtos->current_threadid, &t);

@@ -48,6 +48,8 @@ struct gdb_fileio_info;
  * not sure how this is used with all the recent changes)
  * TARGET_DEBUG_RUNNING = 4: the target is running, but it is executing code on
  * behalf of the debugger (e.g. algorithm for flashing)
+ * TARGET_DISABLED = 5: the target is ignored by openOCD, it won't be examined
+ * or polled
  *
  * also see: target_state_name();
  */
@@ -58,6 +60,7 @@ enum target_state {
 	TARGET_HALTED = 2,
 	TARGET_RESET = 3,
 	TARGET_DEBUG_RUNNING = 4,
+	TARGET_DISABLED = 5,
 };
 
 enum nvp_assert {
@@ -81,7 +84,8 @@ enum target_debug_reason {
 	DBG_REASON_NOTHALTED = 5,
 	DBG_REASON_EXIT = 6,
 	DBG_REASON_EXC_CATCH = 7,
-	DBG_REASON_UNDEFINED = 8,
+	DBG_REASON_RST_CATCH = 8,
+	DBG_REASON_UNDEFINED = 9,
 };
 
 enum target_endianness {

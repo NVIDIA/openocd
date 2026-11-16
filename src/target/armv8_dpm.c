@@ -1359,7 +1359,6 @@ void armv8_dpm_report_dscr(struct arm_dpm *dpm, uint32_t dscr)
 			break;
 		case DSCRV8_ENTRY_HLT:	/* HLT instruction (software breakpoint) */
 		case DSCRV8_ENTRY_BKPT:	/* SW BKPT (?) */
-		case DSCRV8_ENTRY_RESET_CATCH:	/* Reset catch */
 		case DSCRV8_ENTRY_OS_UNLOCK:  /*OS unlock catch*/
 		case DSCRV8_ENTRY_SW_ACCESS_DBG: /*SW access dbg register*/
 			target->debug_reason = DBG_REASON_BREAKPOINT;
@@ -1369,6 +1368,9 @@ void armv8_dpm_report_dscr(struct arm_dpm *dpm, uint32_t dscr)
 			break;
 		case DSCRV8_ENTRY_EXCEPTION_CATCH:  /*exception catch*/
 			target->debug_reason = DBG_REASON_EXC_CATCH;
+			break;
+		case DSCRV8_ENTRY_RESET_CATCH:	/* Reset catch */
+			target->debug_reason = DBG_REASON_RST_CATCH;
 			break;
 		default:
 			target->debug_reason = DBG_REASON_UNDEFINED;
