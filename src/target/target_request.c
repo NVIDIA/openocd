@@ -231,6 +231,12 @@ int delete_debug_msg_receiver(struct command_context *cmd_ctx, struct target *ta
 		do_all_targets = 1;
 	}
 
+	/*
+	 * A command context registers at most one receiver per target, but may
+	 * have one on every target, and a connection closing asks for all of
+	 * them to go. So every target is searched, not just up to the first
+	 * match.
+	 */
 	do {
 		p = &target->dbgmsg;
 		c = *p;
@@ -239,13 +245,12 @@ int delete_debug_msg_receiver(struct command_context *cmd_ctx, struct target *ta
 			if (c->cmd_ctx == cmd_ctx) {
 				*p = next;
 				free(c);
-				if (!*p) {
-					/* disable callback */
+				/* disable callback once no receiver is left */
+				if (!target->dbgmsg)
 					target->dbg_msg_enabled = 0;
-				}
-				return ERROR_OK;
-			} else
-				p = &(c->next);
+				break;
+			}
+			p = &(c->next);
 			c = next;
 		}
 
