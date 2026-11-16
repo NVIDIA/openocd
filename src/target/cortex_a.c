@@ -3618,12 +3618,24 @@ static int dcc_rtt_stop(struct target *target, void *user_data)
  * Only the low byte of each word is carried, which is the shape the target
  * side writes a console in: one character per transfer.
  */
+/*
+ * Hands one byte to every sink as it arrives. Collecting the whole visit
+ * before passing it on would cost nothing in throughput and a great deal in
+ * appearance: a byte takes several debug port transactions, so a full batch is
+ * seconds on a slow probe, and the console would show nothing at all for that
+ * time and then everything at once.
+ */
+static void dcc_rtt_deliver(struct rtt_sink_list **sinks, uint8_t byte)
+{
+	for (struct rtt_sink_list *sink = sinks[0]; sink; sink = sink->next)
+		sink->read(0, &byte, 1, sink->user_data);
+}
+
 static int dcc_rtt_read(struct target *target, const struct rtt_control *ctrl,
 		struct rtt_sink_list **sinks, size_t num_channels,
 		void *user_data)
 {
 	struct armv7a_common *armv7a = target_to_armv7a(target);
-	uint8_t buffer[DCC_RTT_READ_BATCH];
 	size_t length = 0;
 	uint32_t dscr;
 	int retval;
@@ -3645,32 +3657,28 @@ static int dcc_rtt_read(struct target *target, const struct rtt_control *ctrl,
 	retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 			armv7a->debug_base + CPUDBG_DSCR, &dscr);
 	if (retval != ERROR_OK)
-		goto deliver;
+		goto out;
 
-	while ((dscr & DSCR_DTR_TX_FULL) && (length < sizeof(buffer))) {
+	while ((dscr & DSCR_DTR_TX_FULL) && (length < DCC_RTT_READ_BATCH)) {
 		uint32_t data;
 
 		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 				armv7a->debug_base + CPUDBG_DTRTX, &data);
 		if (retval != ERROR_OK)
-			goto deliver;
+			goto out;
 
-		buffer[length] = (uint8_t)(data & 0xffU);
 		length++;
+		dcc_rtt_deliver(sinks, (uint8_t)(data & 0xffU));
 
 		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 				armv7a->debug_base + CPUDBG_DSCR, &dscr);
 		if (retval != ERROR_OK)
-			goto deliver;
+			goto out;
 	}
 
-deliver:
+out:
 	if (retval != ERROR_OK)
 		LOG_DEBUG("dcc rtt: debug port unreadable, waiting for the next poll");
-
-	for (struct rtt_sink_list *sink = sinks[0]; sink && length;
-			sink = sink->next)
-		sink->read(0, buffer, length, sink->user_data);
 
 	return ERROR_OK;
 }
