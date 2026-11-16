@@ -434,7 +434,7 @@ static int aarch64_halt_smp(struct target *target, bool exc_target)
 				   when woken up, or stay alseep. */
 				if (curr->state == TARGET_RESET) {
 					aarch64_enable_reset_catch(curr, true);
-				} else {
+				} else if (all_halted) {
 					all_halted = false;
 					first_not_halted = curr;
 				}
@@ -453,22 +453,28 @@ static int aarch64_halt_smp(struct target *target, bool exc_target)
 			break;
 
 		if (timeval_ms() > then + 1000) {
-			LOG_INFO("Timeout waiting for %s SMP targets to stop.",
-								target_name(target));
-			retval = ERROR_TARGET_TIMEOUT;
-			break;
+			if (next == first_not_halted) {
+				LOG_ERROR("Timeout waiting for %s SMP targets to stop (%s still running).",
+									target_name(target), target_name(first_not_halted));
+				retval = ERROR_TARGET_TIMEOUT;
+				break;
+			} else {
+				/*
+				 * HACK: on Hi6220 there are 8 cores organized in 2 clusters
+				 * and it looks like the CTI's are not connected by a common
+				 * trigger matrix. It seems that we need to halt one core in each
+				 * cluster explicitly. So if we find that a core has not halted
+				 * yet, we trigger an explicit halt for the second cluster.
+				 */
+				LOG_WARNING("Timeout waiting for %s to stop, forcing halt.",
+										target_name(first_not_halted));
+				retval = aarch64_halt_one(first_not_halted, HALT_LAZY);
+				if (retval != ERROR_OK)
+					break;
+				next = first_not_halted;
+				then = timeval_ms();
+			}
 		}
-
-		/*
-		 * HACK: on Hi6220 there are 8 cores organized in 2 clusters
-		 * and it looks like the CTI's are not connected by a common
-		 * trigger matrix. It seems that we need to halt one core in each
-		 * cluster explicitly. So if we find that a core has not halted
-		 * yet, we trigger an explicit halt for the second cluster.
-		 */
-		retval = aarch64_halt_one(first_not_halted, HALT_LAZY);
-		if (retval != ERROR_OK)
-			break;
 	}
 
 	return retval;
@@ -890,6 +896,7 @@ static int aarch64_resume(struct target *target, int current,
 		if (not_halted)
 			return ERROR_TARGET_NOT_HALTED;
 	}
+	LOG_INFO("Resuming %s%s", target_name(target), target->smp ? " (SMP)" : "");
 
 	/*
 	 * If this target is part of a SMP group, prepare the others
@@ -914,6 +921,7 @@ static int aarch64_resume(struct target *target, int current,
 		return retval;
 
 	if (target->smp) {
+		struct target *last_restarted = target;
 		int64_t then = timeval_ms();
 		for (;;) {
 			struct target *curr = target;
@@ -933,8 +941,10 @@ static int aarch64_resume(struct target *target, int current,
 				retval = aarch64_check_state_one(curr,
 						PRSR_SDR, PRSR_SDR, &resumed, &prsr);
 				if (retval != ERROR_OK || (!resumed && (prsr & PRSR_HALT))) {
-					all_resumed = false;
-					first_not_resumed = curr;
+					if (all_resumed) {
+						all_resumed = false;
+						first_not_resumed = curr;
+					}
 					continue;
 				}
 
@@ -942,6 +952,9 @@ static int aarch64_resume(struct target *target, int current,
 					curr->state = TARGET_RUNNING;
 					curr->debug_reason = DBG_REASON_NOTHALTED;
 					target_call_event_callbacks(curr, TARGET_EVENT_RESUMED);
+					/* Reset timer such that timeout is always from the last state
+					   change seen. */
+					then = timeval_ms();
 				}
 			}
 
@@ -949,21 +962,28 @@ static int aarch64_resume(struct target *target, int current,
 				break;
 
 			if (timeval_ms() > then + 1000) {
-				LOG_ERROR("%s: timeout waiting for target %s to resume", __func__, target_name(curr));
-				retval = ERROR_TARGET_TIMEOUT;
-				break;
+				if (last_restarted == first_not_resumed) {
+					LOG_ERROR("Timeout waiting for target %s to resume",
+										target_name(first_not_resumed));
+					retval = ERROR_TARGET_TIMEOUT;
+					break;
+				} else {
+					/*
+					 * HACK: on Hi6220 there are 8 cores organized in 2 clusters
+					 * and it looks like the CTI's are not connected by a common
+					 * trigger matrix. It seems that we need to halt one core in each
+					 * cluster explicitly. So if we find that a core has not halted
+					 * yet, we trigger an explicit resume for the second cluster.
+					 */
+					LOG_WARNING("Timeout waiting for target %s to start, force resume",
+										target_name(first_not_resumed));
+					retval = aarch64_do_restart_one(first_not_resumed, RESTART_LAZY);
+					if (retval != ERROR_OK)
+						break;
+					last_restarted = first_not_resumed;
+					then = timeval_ms();
+				}
 			}
-
-			/*
-			 * HACK: on Hi6220 there are 8 cores organized in 2 clusters
-			 * and it looks like the CTI's are not connected by a common
-			 * trigger matrix. It seems that we need to halt one core in each
-			 * cluster explicitly. So if we find that a core has not halted
-			 * yet, we trigger an explicit resume for the second cluster.
-			 */
-			retval = aarch64_do_restart_one(first_not_resumed, RESTART_LAZY);
-			if (retval != ERROR_OK)
-				break;
 		}
 	}
 
