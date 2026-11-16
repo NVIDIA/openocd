@@ -125,6 +125,7 @@ int semihosting_common_init(struct target *target, void *setup,
 	semihosting->is_active = false;
 	semihosting->redirect_cfg = SEMIHOSTING_REDIRECT_CFG_NONE;
 	semihosting->tcp_connection = NULL;
+	semihosting->tcp_service = NULL;
 	semihosting->stdin_fd = -1;
 	semihosting->stdout_fd = -1;
 	semihosting->stderr_fd = -1;
@@ -155,9 +156,14 @@ int semihosting_common_init(struct target *target, void *setup,
 	return ERROR_OK;
 }
 
+/* Named in one place, because the service has to be found again to remove it. */
+#define SEMIHOSTING_SERVICE_NAME "semihosting"
+
 struct semihosting_tcp_service {
 	struct semihosting *semihosting;
 	char *name;
+	/* Kept so the service can be removed with no client connected. */
+	char *port;
 	int error;
 };
 
@@ -1726,27 +1732,52 @@ static int semihosting_service_input_handler(struct connection *connection)
 static int semihosting_service_connection_closed_handler(struct connection *connection)
 {
 	struct semihosting_tcp_service *service = connection->service->priv;
-	if (service) {
-		free(service->name);
-		free(service);
-	}
+
+	/*
+	 * Only the client has gone. The service belongs to the redirection, not
+	 * to whoever happened to be connected, and freeing it here left it
+	 * registered and listening with a dangling private pointer: the next
+	 * client to connect wrote through freed memory, and so did every write
+	 * the target made afterwards, because the connection was not forgotten
+	 * either.
+	 */
+	if (service && (service->semihosting->tcp_connection == connection))
+		service->semihosting->tcp_connection = NULL;
 
 	return ERROR_OK;
 }
 
 static void semihosting_tcp_close_cnx(struct semihosting *semihosting)
 {
-	if (!semihosting->tcp_connection)
+	struct semihosting_tcp_service *service = semihosting->tcp_service;
+	char *name;
+	char *port;
+
+	if (!service)
 		return;
 
-	struct service *service = semihosting->tcp_connection->service;
-	remove_service(service->name, service->port);
-	semihosting->tcp_connection = NULL;
+	/*
+	 * add_service() took the structure and remove_service() frees it, but
+	 * the server knows nothing of what it points at. So take the strings
+	 * out of it first, and release them once the service, and with it the
+	 * structure, is gone. Removing the service also closes any client still
+	 * attached, which reaches the handler above while the structure is
+	 * still there to be read.
+	 */
+	name = service->name;
+	port = service->port;
 
+	semihosting->tcp_connection = NULL;
+	semihosting->tcp_service = NULL;
+
+	remove_service(SEMIHOSTING_SERVICE_NAME, port);
+
+	free(name);
+	free(port);
 }
 
 static const struct service_driver semihosting_service_driver = {
-	.name = "semihosting",
+	.name = SEMIHOSTING_SERVICE_NAME,
 	.new_connection_during_keep_alive_handler = NULL,
 	.new_connection_handler = semihosting_service_new_connection_handler,
 	.input_handler = semihosting_service_input_handler,
@@ -1867,15 +1898,26 @@ COMMAND_HANDLER(handle_common_semihosting_redirect_command)
 			return ERROR_FAIL;
 		}
 
+		service->port = strdup(port);
+		if (!service->port) {
+			LOG_ERROR("Out of memory");
+			free(service->name);
+			free(service);
+			return ERROR_FAIL;
+		}
+
 		int ret = add_service(&semihosting_service_driver,
 				port, 1, service);
 
 		if (ret != ERROR_OK) {
 			LOG_ERROR("failed to initialize %s", service->name);
+			free(service->port);
 			free(service->name);
 			free(service);
 			return ERROR_FAIL;
 		}
+
+		semihosting->tcp_service = service;
 	}
 
 	semihosting->redirect_cfg = cfg;
