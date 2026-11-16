@@ -11,6 +11,7 @@
 
 #include "tcl_server.h"
 #include <target/target.h>
+#include <target/target_request.h>
 #include <helper/binarybuffer.h>
 
 #define TCL_SERVER_VERSION		"TCL Server 0.1"
@@ -261,6 +262,9 @@ static int tcl_closed(struct connection *connection)
 	target_unregister_event_callback(tcl_target_callback_event_handler, connection);
 	target_unregister_reset_callback(tcl_target_callback_reset_handler, connection);
 	target_unregister_trace_callback(tcl_target_callback_trace_handler, connection);
+
+	/* if this connection registered a debug-message receiver delete it */
+	delete_debug_msg_receiver(connection->cmd_ctx, NULL);
 
 	return ERROR_OK;
 }
