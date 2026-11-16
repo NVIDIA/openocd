@@ -104,6 +104,8 @@ struct target;
 /*
  * A pointer to this structure was added to the target structure.
  */
+struct semihosting_tcp_service;
+
 struct semihosting {
 
 	/** A flag reporting whether semihosting is active. */
@@ -117,6 +119,15 @@ struct semihosting {
 
 	/** Handle to redirect semihosting print via tcp */
 	struct connection *tcp_connection;
+
+	/**
+	 * The redirection service, for as long as one is listening.
+	 *
+	 * Held separately from the connection because the service outlives any
+	 * client: a connection closing has to be able to forget the client
+	 * without losing the means to shut the service down later.
+	 */
+	struct semihosting_tcp_service *tcp_service;
 
 	/** A flag reporting whether semihosting fileio is active. */
 	bool is_fileio;
