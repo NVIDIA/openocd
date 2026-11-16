@@ -99,6 +99,10 @@ struct cortex_a_common {
 
 	enum cortex_a_isrmasking_mode isrmasking_mode;
 	enum cortex_a_dacrfixup_mode dacrfixup_mode;
+
+	/* The DCC is carrying an RTT console, so DBGDTRTX words are console
+	 * bytes rather than target requests. */
+	bool dcc_rtt_active;
 };
 
 static inline struct cortex_a_common *
