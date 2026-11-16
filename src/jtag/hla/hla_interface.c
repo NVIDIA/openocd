@@ -114,16 +114,18 @@ static int hl_interface_init(void)
 	return hl_layout_init(&hl_if);
 }
 
-static int hl_interface_quit(void)
+int hl_interface_close(void)
 {
-	LOG_DEBUG("hl_interface_quit");
+	LOG_DEBUG("hl_interface_close");
 
-	if (hl_if.layout->api->close)
+	if (hl_if.handle && hl_if.layout->api->close)
 		hl_if.layout->api->close(hl_if.handle);
+	hl_if.handle = NULL;
 
 	jtag_command_queue_reset();
 
 	free((void *)hl_if.param.device_desc);
+	hl_if.param.device_desc = NULL;
 
 	return ERROR_OK;
 }
@@ -365,7 +367,7 @@ struct adapter_driver hl_adapter_driver = {
 	.commands = hl_interface_command_handlers,
 
 	.init = hl_interface_init,
-	.quit = hl_interface_quit,
+	.quit = hl_interface_close,
 	.reset = hl_interface_reset,
 	.speed = &hl_interface_speed,
 	.khz = &hl_interface_khz,

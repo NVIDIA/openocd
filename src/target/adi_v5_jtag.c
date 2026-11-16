@@ -29,6 +29,7 @@
 #include "arm_adi_v5.h"
 #include <helper/time_support.h>
 #include <helper/list.h>
+#include <transport/transport.h>
 #include <jtag/swd.h>
 
 /*#define DEBUG_WAIT*/
@@ -237,6 +238,7 @@ static void jtag_quit(struct adiv5_dap *dap)
 		list_del(&el->lh);
 		free(el);
 	}
+	transport_set_connected(get_current_transport(), false);
 }
 
 /***************************************************************************
@@ -656,6 +658,7 @@ static int jtagdp_transaction_endcheck(struct adiv5_dap *dap)
 		if ((ctrlstat & pwrmask) != pwrmask) {
 			LOG_WARNING("Debug regions are unpowered, an unexpected reset might have happened");
 			dap->do_reconnect = true;
+			transport_set_connected(get_current_transport(), false);
 		}
 
 		if (ctrlstat & SSTICKYERR)
@@ -682,16 +685,24 @@ static int jtagdp_transaction_endcheck(struct adiv5_dap *dap)
 
 static int jtag_connect(struct adiv5_dap *dap)
 {
-	dap->do_reconnect = false;
-	return dap_dp_init(dap);
+	int retval = dap_dp_init(dap);
+	if (retval == ERROR_OK) {
+		transport_set_connected(get_current_transport(), true);
+	}
+	return retval;
 }
 
 static int jtag_check_reconnect(struct adiv5_dap *dap)
 {
-	if (dap->do_reconnect)
-		return jtag_connect(dap);
+	int ret = ERROR_OK;
 
-	return ERROR_OK;
+	if (dap->do_reconnect) {
+		ret = jtag_connect(dap);
+		if (ret == ERROR_OK)
+			transport_call_event_callbacks(get_current_transport(),
+																			TRANSPORT_EVENT_RECONNECTED);
+	}
+	return ret;
 }
 
 static int jtag_send_sequence(struct adiv5_dap *dap, enum swd_special_seq seq)

@@ -86,9 +86,10 @@ static int swd_run_inner(struct adiv5_dap *dap)
 
 	retval = swd->run();
 
-	if (retval != ERROR_OK) {
+	if ((retval != ERROR_OK) && !dap->do_reconnect) {
 		/* fault response */
 		dap->do_reconnect = true;
+		transport_set_connected(get_current_transport(), false);
 	}
 
 	return retval;
@@ -433,16 +434,23 @@ static int swd_connect(struct adiv5_dap *dap)
 
 	if (status == ERROR_OK)
 		status = dap_dp_init(dap);
+	if (status == ERROR_OK)
+		transport_set_connected(get_current_transport(), true);
 
 	return status;
 }
 
 static int swd_check_reconnect(struct adiv5_dap *dap)
 {
-	if (dap->do_reconnect)
-		return swd_connect(dap);
+	int ret = ERROR_OK;
 
-	return ERROR_OK;
+	if (dap->do_reconnect) {
+		ret = swd_connect(dap);
+		if (ret == ERROR_OK)
+			transport_call_event_callbacks(get_current_transport(),
+																			TRANSPORT_EVENT_RECONNECTED);
+	}
+	return ret;
 }
 
 static int swd_queue_ap_abort(struct adiv5_dap *dap, uint8_t *ack)
@@ -633,6 +641,7 @@ static void swd_quit(struct adiv5_dap *dap)
 
 	/* flush the queue to shift out the sequence before exit */
 	swd->run();
+	transport_set_connected(get_current_transport(), false);
 }
 
 const struct dap_ops swd_dap_ops = {

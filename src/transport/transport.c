@@ -2,7 +2,7 @@
 
 /*
  * Copyright (c) 2010 by David Brownell
- * Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
  */
 
 #ifdef HAVE_CONFIG_H
@@ -32,6 +32,7 @@
  */
 
 #include <helper/log.h>
+#include <helper/jim-nvp.h>
 #include <helper/replacements.h>
 #include <transport/transport.h>
 
@@ -55,6 +56,148 @@ static const char * const *allowed_transports;
 
 /** * The transport being used for the current OpenOCD session.  */
 static struct transport *session;
+
+struct transport_event_action {
+	enum transport_event event;
+	Jim_Interp *interp;
+	Jim_Obj *body;
+	struct transport_event_action *next;
+};
+
+struct transport_event_callback {
+	int (*callback)(struct transport *transport, enum transport_event event, void *priv);
+	void *priv;
+	bool removed;
+	struct transport_event_callback *next;
+};
+
+static struct transport_event_callback *transport_event_callbacks;
+/* Nested dispatches may still hold pointers to removed list entries. */
+static unsigned int transport_event_dispatch_depth;
+
+static void transport_free_removed_event_callbacks(void)
+{
+	if (transport_event_dispatch_depth)
+		return;
+
+	struct transport_event_callback **entry = &transport_event_callbacks;
+	while (*entry) {
+		if ((*entry)->removed) {
+			struct transport_event_callback *removed = *entry;
+			*entry = removed->next;
+			free(removed);
+		} else {
+			entry = &(*entry)->next;
+		}
+	}
+}
+
+static const struct jim_nvp nvp_transport_event[] = {
+	{ .value = TRANSPORT_EVENT_INITIALIZED, .name = "initialized" },
+	{ .value = TRANSPORT_EVENT_INIT_FAILED, .name = "init-failed" },
+	{ .value = TRANSPORT_EVENT_CONNECTED, .name = "connected" },
+	{ .value = TRANSPORT_EVENT_DISCONNECTED, .name = "disconnected" },
+	{ .value = TRANSPORT_EVENT_RECONNECTED, .name = "reconnected" },
+	{ .name = NULL, .value = -1 },
+};
+
+const char *transport_event_name(enum transport_event event)
+{
+	const struct jim_nvp *n = jim_nvp_value2name_simple(nvp_transport_event, event);
+	return n->name ? n->name : "invalid-event";
+}
+
+static struct transport_event_action *transport_find_event_action(
+		struct transport *transport, enum transport_event event)
+{
+	for (struct transport_event_action *action = transport->event_action;
+			action; action = action->next) {
+		if (action->event == event)
+			return action;
+	}
+	return NULL;
+}
+
+int transport_call_event_callbacks(struct transport *transport, enum transport_event event)
+{
+	if (!transport || !jim_nvp_value2name_simple(nvp_transport_event, event)->name)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	LOG_DEBUG("transport event %s for %s", transport_event_name(event), transport->name);
+	struct transport_event_action *action = transport_find_event_action(transport, event);
+	if (action) {
+		int retval = Jim_EvalObj(action->interp, action->body);
+		if (retval == ERROR_COMMAND_CLOSE_CONNECTION)
+			return ERROR_OK;
+		if (retval == JIM_RETURN)
+			retval = action->interp->returnCode;
+		if (retval != JIM_OK) {
+			Jim_MakeErrorMessage(action->interp);
+			LOG_USER("Error executing event %s on transport %s:\n%s",
+				transport_event_name(event), transport->name,
+				Jim_GetString(Jim_GetResult(action->interp), NULL));
+			Jim_Eval(action->interp, "error \"\" \"\"");
+		}
+	}
+
+	transport_event_dispatch_depth++;
+	for (struct transport_event_callback *callback = transport_event_callbacks;
+			callback; callback = callback->next) {
+		if (!callback->removed)
+			callback->callback(transport, event, callback->priv);
+	}
+	transport_event_dispatch_depth--;
+	transport_free_removed_event_callbacks();
+	return ERROR_OK;
+}
+
+void transport_set_connected(struct transport *transport, bool connected)
+{
+	if (!transport || transport->connected == connected)
+		return;
+
+	transport->connected = connected;
+	if (connected) {
+		transport_call_event_callbacks(transport, TRANSPORT_EVENT_CONNECTED);
+	} else {
+		transport_call_event_callbacks(transport, TRANSPORT_EVENT_DISCONNECTED);
+	}
+}
+
+int transport_register_event_callback(int (*callback)(struct transport *transport,
+		enum transport_event event, void *priv), void *priv)
+{
+	if (!callback)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	struct transport_event_callback **tail = &transport_event_callbacks;
+	while (*tail)
+		tail = &(*tail)->next;
+	*tail = calloc(1, sizeof(**tail));
+	if (!*tail)
+		return ERROR_FAIL;
+	(*tail)->callback = callback;
+	(*tail)->priv = priv;
+	return ERROR_OK;
+}
+
+int transport_unregister_event_callback(int (*callback)(struct transport *transport,
+		enum transport_event event, void *priv), void *priv)
+{
+	if (!callback)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	struct transport_event_callback **entry = &transport_event_callbacks;
+	while (*entry) {
+		if (!(*entry)->removed && (*entry)->callback == callback && (*entry)->priv == priv) {
+			(*entry)->removed = true;
+			transport_free_removed_event_callbacks();
+			return ERROR_OK;
+		}
+		entry = &(*entry)->next;
+	}
+	return ERROR_OK;
+}
 
 static int transport_select(struct command_context *ctx, const char *name)
 {
@@ -176,7 +319,19 @@ int transport_cleanup_all(void)
 			if (r != ERROR_OK)
 				retv = r;
 		}
+		struct transport_event_action *action = t->event_action;
+		while (action) {
+			struct transport_event_action *next = action->next;
+			Jim_DecrRefCount(action->interp, action->body);
+			free(action);
+			action = next;
+		}
+		t->event_action = NULL;
 	}
+	for (struct transport_event_callback *callback = transport_event_callbacks;
+			callback; callback = callback->next)
+		callback->removed = true;
+	transport_free_removed_event_callbacks();
 	return retv;
 }
 
@@ -252,7 +407,10 @@ COMMAND_HANDLER(handle_transport_init)
 		return ERROR_FAIL;
 	}
 
-	return session->init(CMD_CTX);
+	int retval = session->init(CMD_CTX);
+	transport_call_event_callbacks(session,
+		retval == ERROR_OK ? TRANSPORT_EVENT_INITIALIZED : TRANSPORT_EVENT_INIT_FAILED);
+	return retval;
 }
 
 COMMAND_HANDLER(handle_transport_list)
@@ -334,7 +492,140 @@ static int jim_transport_select(Jim_Interp *interp, int argc, Jim_Obj * const *a
 	}
 }
 
+static int transport_parse_event(Jim_Interp *interp, Jim_Obj *obj,
+		enum transport_event *event)
+{
+	const char *name = Jim_GetString(obj, NULL);
+	const struct jim_nvp *n = jim_nvp_name2value_simple(nvp_transport_event, name);
+	if (!n->name) {
+		Jim_SetResultFormatted(interp, "unknown transport event: %s", name);
+		return JIM_ERR;
+	}
+	*event = n->value;
+	return JIM_OK;
+}
+
+static int jim_transport_event_configure(Jim_Interp *interp, int argc,
+		Jim_Obj *const *argv)
+{
+	if (argc != 4 || strcmp(Jim_GetString(argv[1], NULL), "-event")) {
+		Jim_WrongNumArgs(interp, 1, argv, "-event name body");
+		return JIM_ERR;
+	}
+	if (!session) {
+		Jim_SetResultString(interp, "select a transport first", -1);
+		return JIM_ERR;
+	}
+	enum transport_event event;
+	if (transport_parse_event(interp, argv[2], &event) != JIM_OK)
+		return JIM_ERR;
+
+	struct transport_event_action *action = transport_find_event_action(session, event);
+	if (!action) {
+		action = calloc(1, sizeof(*action));
+		if (!action)
+			return JIM_ERR;
+		action->event = event;
+		action->next = session->event_action;
+		session->event_action = action;
+	} else {
+		Jim_DecrRefCount(action->interp, action->body);
+	}
+	action->interp = interp;
+	action->body = Jim_DuplicateObj(interp, argv[3]);
+	Jim_IncrRefCount(action->body);
+	Jim_SetEmptyResult(interp);
+	return JIM_OK;
+}
+
+static int jim_transport_event_cget(Jim_Interp *interp, int argc,
+		Jim_Obj *const *argv)
+{
+	if (argc != 3 || strcmp(Jim_GetString(argv[1], NULL), "-event")) {
+		Jim_WrongNumArgs(interp, 1, argv, "-event name");
+		return JIM_ERR;
+	}
+	if (!session) {
+		Jim_SetResultString(interp, "select a transport first", -1);
+		return JIM_ERR;
+	}
+	enum transport_event event;
+	if (transport_parse_event(interp, argv[2], &event) != JIM_OK)
+		return JIM_ERR;
+	struct transport_event_action *action = transport_find_event_action(session, event);
+	if (action)
+		Jim_SetResult(interp, Jim_DuplicateObj(interp, action->body));
+	else
+		Jim_SetEmptyResult(interp);
+	return JIM_OK;
+}
+
+static int jim_transport_invoke_event(Jim_Interp *interp, int argc,
+		Jim_Obj *const *argv)
+{
+	if (argc != 2) {
+		Jim_WrongNumArgs(interp, 1, argv, "event-name");
+		return JIM_ERR;
+	}
+	if (!session) {
+		Jim_SetResultString(interp, "select a transport first", -1);
+		return JIM_ERR;
+	}
+	enum transport_event event;
+	if (transport_parse_event(interp, argv[1], &event) != JIM_OK)
+		return JIM_ERR;
+	return transport_call_event_callbacks(session, event) == ERROR_OK
+		? JIM_OK : JIM_ERR;
+}
+
+COMMAND_HANDLER(handle_transport_event_list)
+{
+	if (CMD_ARGC != 0)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	if (!session) {
+		LOG_ERROR("select a transport first");
+		return ERROR_FAIL;
+	}
+	command_print(CMD, "Event actions for transport %s", session->name);
+	command_print(CMD, "%-25s | Body", "Event");
+	command_print(CMD, "------------------------- | ----------------------------------------");
+	for (struct transport_event_action *action = session->event_action;
+			action; action = action->next)
+		command_print(CMD, "%-25s | %s", transport_event_name(action->event),
+			Jim_GetString(action->body, NULL));
+	command_print(CMD, "***END***");
+	return ERROR_OK;
+}
+
 static const struct command_registration transport_commands[] = {
+	{
+		.name = "configure",
+		.jim_handler = jim_transport_event_configure,
+		.mode = COMMAND_ANY,
+		.help = "Configure a Tcl action for a transport event",
+		.usage = "-event name body",
+	},
+	{
+		.name = "cget",
+		.jim_handler = jim_transport_event_cget,
+		.mode = COMMAND_ANY,
+		.help = "Get the Tcl action for a transport event",
+		.usage = "-event name",
+	},
+	{
+		.name = "event-list",
+		.handler = handle_transport_event_list,
+		.mode = COMMAND_ANY,
+		.help = "List event actions for the selected transport",
+		.usage = "",
+	},
+	{
+		.name = "invoke-event",
+		.jim_handler = jim_transport_invoke_event,
+		.mode = COMMAND_ANY,
+		.help = "Invoke an event on the selected transport",
+		.usage = "event-name",
+	},
 	{
 		.name = "init",
 		.handler = handle_transport_init,

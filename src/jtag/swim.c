@@ -46,7 +46,16 @@ int swim_reconnect(void)
 {
 	assert(adapter_driver->swim_ops);
 
-	return adapter_driver->swim_ops->reconnect();
+	struct transport *transport = get_current_transport();
+	bool was_connected = transport->connected;
+	transport_set_connected(transport, false);
+	int retval = adapter_driver->swim_ops->reconnect();
+	if (retval == ERROR_OK) {
+		transport_set_connected(transport, true);
+		if (was_connected)
+			transport_call_event_callbacks(transport, TRANSPORT_EVENT_RECONNECTED);
+	}
+	return retval;
 }
 
 COMMAND_HANDLER(handle_swim_newtap_command)
@@ -121,18 +130,21 @@ static int swim_transport_select(struct command_context *cmd_ctx)
 static int swim_transport_init(struct command_context *cmd_ctx)
 {
 	enum reset_types jtag_reset_config = jtag_get_reset_config();
+	int retval = ERROR_OK;
 
 	LOG_DEBUG(__func__);
 
 	if (jtag_reset_config & RESET_CNCT_UNDER_SRST) {
 		if (jtag_reset_config & RESET_SRST_NO_GATING)
-			adapter_assert_reset();
+			retval = adapter_assert_reset();
 		else
 			LOG_WARNING("\'srst_nogate\' reset_config option is required");
 	} else
-		adapter_deassert_reset();
+		retval = adapter_deassert_reset();
 
-	return ERROR_OK;
+	if (retval == ERROR_OK)
+		transport_set_connected(get_current_transport(), true);
+	return retval;
 }
 
 static struct transport swim_transport = {
