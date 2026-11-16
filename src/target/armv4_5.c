@@ -659,12 +659,35 @@ static unsigned int arm_gdb_num_core_regs(const struct arm *arm)
 	}
 }
 
+/*
+ * Number of arm_vfp_v3_regs[] entries to expose: the double-precision
+ * registers the implementation has, plus FPSCR.
+ */
+unsigned int arm_vfp_num_regs(const struct arm *arm)
+{
+	if (arm->arm_vfp_version != ARM_VFP_V3)
+		return 0;
+
+	return (arm->arm_vfp_d16 ? 16 : 32) + 1;
+}
+
+/*
+ * FPSCR is the last entry of arm_vfp_v3_regs[], so on a D16 implementation the
+ * exposed index past the last D register has to skip d16..d31 to reach it.
+ */
+static unsigned int arm_vfp_reg_index(const struct arm *arm, unsigned int i)
+{
+	if (arm->arm_vfp_d16 && i == 16)
+		return ARRAY_SIZE(arm_vfp_v3_regs) - 1;
+
+	return i;
+}
+
 struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm)
 {
 	int num_regs = ARRAY_SIZE(arm_core_regs);
 	int num_core_regs = num_regs;
-	if (arm->arm_vfp_version == ARM_VFP_V3)
-		num_regs += ARRAY_SIZE(arm_vfp_v3_regs);
+	num_regs += arm_vfp_num_regs(arm);
 
 	struct reg_cache *cache = malloc(sizeof(struct reg_cache));
 	struct reg *reg_list = calloc(num_regs, sizeof(struct reg));
@@ -741,17 +764,19 @@ struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm)
 
 	int j;
 	for (i = num_core_regs, j = 0; i < num_regs; i++, j++) {
-		reg_arch_info[i].num = arm_vfp_v3_regs[j].id;
-		reg_arch_info[i].mode = arm_vfp_v3_regs[j].mode;
+		unsigned int src = arm_vfp_reg_index(arm, j);
+
+		reg_arch_info[i].num = arm_vfp_v3_regs[src].id;
+		reg_arch_info[i].mode = arm_vfp_v3_regs[src].mode;
 		reg_arch_info[i].target = target;
 		reg_arch_info[i].arm = arm;
 
-		reg_list[i].name = arm_vfp_v3_regs[j].name;
+		reg_list[i].name = arm_vfp_v3_regs[src].name;
 		/* The target description hands GDB this number, and the p and P
 		 * packets index arm_get_gdb_reg_list()'s list by it, which places
 		 * the floating point registers straight after the core ones. */
 		reg_list[i].number = arm_gdb_num_core_regs(arm) + j;
-		reg_list[i].size = arm_vfp_v3_regs[j].bits;
+		reg_list[i].size = arm_vfp_v3_regs[src].bits;
 		reg_list[i].value = reg_arch_info[i].value;
 		reg_list[i].type = &arm_reg_type;
 		reg_list[i].arch_info = &reg_arch_info[i];
@@ -760,12 +785,12 @@ struct reg_cache *arm_build_reg_cache(struct target *target, struct arm *arm)
 		reg_list[i].caller_save = false;
 
 		reg_list[i].reg_data_type = malloc(sizeof(struct reg_data_type));
-		reg_list[i].reg_data_type->type = arm_vfp_v3_regs[j].type;
+		reg_list[i].reg_data_type->type = arm_vfp_v3_regs[src].type;
 
 		reg_list[i].feature = malloc(sizeof(struct reg_feature));
-		reg_list[i].feature->name = arm_vfp_v3_regs[j].feature;
+		reg_list[i].feature->name = arm_vfp_v3_regs[src].feature;
 
-		reg_list[i].group = arm_vfp_v3_regs[j].group;
+		reg_list[i].group = arm_vfp_v3_regs[src].group;
 
 		cache->num_regs++;
 	}
@@ -1324,8 +1349,8 @@ int arm_get_gdb_reg_list(struct target *target,
 	case REG_CLASS_ALL:
 		*reg_list_size = arm_gdb_num_core_regs(arm);
 		unsigned int list_size_core = *reg_list_size;
-		if (arm->arm_vfp_version == ARM_VFP_V3)
-			*reg_list_size += 33;
+		unsigned int num_vfp_regs = arm_vfp_num_regs(arm);
+		*reg_list_size += num_vfp_regs;
 
 		*reg_list = malloc(sizeof(struct reg *) * (*reg_list_size));
 
@@ -1353,9 +1378,9 @@ int arm_get_gdb_reg_list(struct target *target,
 		(*reg_list)[24] = &arm_gdb_dummy_fps_reg;
 		(*reg_list)[24]->size = 0;
 
-		if (arm->arm_vfp_version == ARM_VFP_V3) {
+		if (num_vfp_regs > 0) {
 			unsigned int num_core_regs = ARRAY_SIZE(arm_core_regs);
-			for (i = 0; i < 33; i++)
+			for (i = 0; i < num_vfp_regs; i++)
 				(*reg_list)[list_size_core + i] = &(arm->core_cache->reg_list[num_core_regs + i]);
 		}
 

@@ -140,6 +140,19 @@
  */
 #define ARMV4_5_VMRS(rt) (0xeef10a10 | ((rt) << 12))
 
+/* Moves the value of MVFR0 to an ARM core register. MVFR0[3:0] reports how
+ * many double-precision registers the implementation has, which is the only
+ * way to tell a VFPv3-D16 core from a D32 one.
+ * rt: Arm core register
+ */
+#define ARMV4_5_VMRS_MVFR0(rt) (0xeef70a10 | ((rt) << 12))
+
+/* Moves the value of FPEXC to an ARM core register. FPEXC can be read while
+ * its EN bit is clear, which is what the other VFP instructions need set.
+ * rt: Arm core register
+ */
+#define ARMV4_5_VMRS_FPEXC(rt) (0xeef80a10 | ((rt) << 12))
+
 /* Moves the value of an ARM core register to the FPSCR.
  * rt: Arm core register
  */

@@ -165,6 +165,21 @@ int arm_dpm_read_reg(struct arm_dpm *dpm, struct reg *r, unsigned regnum)
 	uint32_t value;
 	int retval;
 
+	/*
+	 * A core refusing a floating point transfer only sets the sticky
+	 * Undefined flag in DSCR, and the read that follows returns whatever r0
+	 * and r1 held, so report zero without running anything.
+	 */
+	if (regnum >= ARM_VFP_V3_D0 && regnum <= ARM_VFP_V3_FPSCR &&
+			dpm->arm->arm_vfp_inaccessible) {
+		buf_set_u32(r->value, 0, 32, 0);
+		if (r->size > 32)
+			buf_set_u32(r->value, 32, 32, 0);
+		r->valid = true;
+		r->dirty = false;
+		return ERROR_OK;
+	}
+
 	switch (regnum) {
 		case 0 ... 14:
 			/* return via DCC:  "MCR p14, 0, Rnum, c0, c5, 0" */
@@ -268,6 +283,15 @@ static int dpm_write_reg(struct arm_dpm *dpm, struct reg *r, unsigned regnum)
 {
 	int retval;
 	uint32_t value = buf_get_u32(r->value, 0, 32);
+
+	/* The core would refuse the transfer, see arm_dpm_read_reg(). */
+	if (regnum >= ARM_VFP_V3_D0 && regnum <= ARM_VFP_V3_FPSCR &&
+			dpm->arm->arm_vfp_inaccessible) {
+		LOG_WARNING("%s: floating point unit not accessible, write to %s dropped",
+			target_name(dpm->arm->target), r->name);
+		r->dirty = false;
+		return ERROR_OK;
+	}
 
 	switch (regnum) {
 		case 0 ... 14:

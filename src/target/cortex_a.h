@@ -103,6 +103,19 @@ struct cortex_a_common {
 	/* The DCC is carrying an RTT console, so DBGDTRTX words are console
 	 * bytes rather than target requests. */
 	bool dcc_rtt_active;
+
+	/* Whether the core has an FPU, and how many D registers, can only be
+	 * read by executing VMRS, which needs the core halted, so it is checked
+	 * on debug entry rather than at examine time. Set once that check has
+	 * had a definite answer.
+	 */
+	bool vfp_checked;
+
+	/* The check found the FPU switched off and has said so once. */
+	bool vfp_off_reported;
+
+	/* The check found no FPU at all. */
+	bool vfp_absent;
 };
 
 static inline struct cortex_a_common *
