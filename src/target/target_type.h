@@ -309,6 +309,11 @@ struct target_type {
 	 * will typically be 32 for 32-bit targets, and 64 for 64-bit targets. If
 	 * not implemented, it's assumed to be 32. */
 	unsigned int (*data_bits)(struct target *target);
+
+	/* Called if target was examined and is disabled or openocd shuts down, this
+	 * routine can turn off any feature that was enabled in order to allow
+	 * OpenOCD to control the target. */
+	int (*disable)(struct target *target);
 };
 
 #endif /* OPENOCD_TARGET_TARGET_TYPE_H */

@@ -307,6 +307,7 @@ static const struct jim_nvp nvp_target_state[] = {
 	{ .name = "halted",  .value = TARGET_HALTED },
 	{ .name = "reset",   .value = TARGET_RESET },
 	{ .name = "debug-running", .value = TARGET_DEBUG_RUNNING },
+	{ .name = "disabled", .value = TARGET_DISABLED },
 	{ .name = NULL, .value = -1 },
 };
 
@@ -319,6 +320,7 @@ static const struct jim_nvp nvp_target_debug_reason[] = {
 	{ .name = "target-not-halted",         .value = DBG_REASON_NOTHALTED  },
 	{ .name = "program-exit",              .value = DBG_REASON_EXIT },
 	{ .name = "exception-catch",           .value = DBG_REASON_EXC_CATCH },
+	{ .name = "reset-catch",               .value = DBG_REASON_RST_CATCH },
 	{ .name = "undefined",                 .value = DBG_REASON_UNDEFINED },
 	{ .name = NULL, .value = -1 },
 };
@@ -814,6 +816,10 @@ static int default_check_reset(struct target *target)
  * everyone call this function to avoid any discrepancies. */
 int target_examine_one(struct target *target)
 {
+	/* Ignore the target if disabled */
+	if (target->state == TARGET_DISABLED)
+		return ERROR_OK;
+
 	if (!target->retry_examine)
 		/* Do not re-run the callback if called before. */
 		target_call_event_callbacks(target, TARGET_EVENT_EXAMINE_START);
@@ -891,6 +897,36 @@ int target_examine(void)
 			}
 			retval = retval2;
 		}
+	}
+	return retval;
+}
+
+/* Can be used to tell OpenOCD to ignore a target from now on, or undo that */
+static int target_set_ignore(struct target *target, bool on) {
+	int retval = ERROR_OK;
+
+	if (on) {
+		int target_smp_val = target->smp;
+
+		/* Clear all the target breakpoints but make sure to not clear all targets
+		 * in an SMP block at the same time */
+		target->smp = 0;
+		breakpoint_remove_all(target);
+		target->smp = target_smp_val;
+		if (target_was_examined (target) && target->type->disable)
+			retval = target->type->disable(target);
+		/* Clear examined state */
+		target_reset_examined(target);
+		/* Now mark target as disabled */
+		target->state = TARGET_DISABLED;
+	} else {
+		/* Force re-examining the target */
+		target_reset_examined(target);
+		retval = target_examine_one(target);
+		/* ERROR_WAIT is acceptable once a target is enabled, target is not
+		 * ready but enabled. */
+		if (retval == ERROR_WAIT)
+			retval = ERROR_OK;
 	}
 	return retval;
 }
@@ -1921,6 +1957,9 @@ int target_call_event_callbacks(struct target *target, enum target_event event)
 	struct target_event_callback *callback = target_event_callbacks;
 	struct target_event_callback *next_callback;
 
+	if (target->state == TARGET_DISABLED)
+		return ERROR_OK;
+
 	if (event == TARGET_EVENT_HALTED) {
 		/* execute early halted first */
 		target_call_event_callbacks(target, TARGET_EVENT_GDB_HALT);
@@ -1945,6 +1984,9 @@ int target_call_reset_callbacks(struct target *target, enum target_reset_mode re
 {
 	struct target_reset_callback *callback;
 
+	if (target && (target->state == TARGET_DISABLED))
+		return ERROR_OK;
+
 	LOG_DEBUG("target reset %i (%s)", reset_mode,
 			jim_nvp_value2name_simple(nvp_reset_modes, reset_mode)->name);
 
@@ -1957,6 +1999,9 @@ int target_call_reset_callbacks(struct target *target, enum target_reset_mode re
 int target_call_trace_callbacks(struct target *target, size_t len, uint8_t *data)
 {
 	struct target_trace_callback *callback;
+
+	if (target && (target->state == TARGET_DISABLED))
+		return ERROR_OK;
 
 	list_for_each_entry(callback, &target_trace_callback_list, list)
 		callback->callback(target, len, data, callback->priv);
@@ -2337,6 +2382,9 @@ uint32_t target_get_working_area_avail(struct target *target)
 static void target_destroy(struct target *target)
 {
 	struct target *tgt;
+
+	if (target_was_examined (target) && target->type->disable)
+		target->type->disable(target);
 
 	if (target->type->deinit_target)
 		target->type->deinit_target(target);
@@ -3157,13 +3205,32 @@ int handle_target(void *priv)
 		   taking much longer than TARGET_DEFAULT_POLLING_INTERVAL and
 		   using all processing power, limit how much is processed on
 		   each call to handle_target(). */
-		if ((current_time - start_time) > TARGET_DEFAULT_POLLING_INTERVAL/2) {
+		if ((current_time - start_time) > polling_interval/2) {
 			LOG_DEBUG_IO("Yielding to other tasks after %d iterations.", iterations);
 			break;
 		}
 
-		if (target->retry_examine)
-			target_examine_one(target);
+		/* If a previous examine failed we will keep trying to re-examine but
+		 * slowing things down a bit. */
+		if (target->retry_examine) {
+			if (target->backoff.times > target->backoff.count) {
+				/* do not poll this time as we failed previously */
+				target->backoff.count++;
+				continue;
+			}
+			target->backoff.count = 0;
+			if (target_examine_one(target) != ERROR_OK) {
+				/* 100ms polling interval. Increase interval between polling up to 1.5s */
+				if (target->backoff.times * polling_interval < 1000) {
+					target->backoff.times *= 2;
+					target->backoff.times++;
+				}
+				LOG_DEBUG("Examination of %s failed again, retry in %dms",
+						 target_name (target), target->backoff.times * polling_interval);
+				continue;
+			}
+			target->backoff.times = 0;
+		}
 
 		if (!target_was_examined(target))
 			continue;
@@ -3172,45 +3239,21 @@ int handle_target(void *priv)
 				target->has_tap && !target->tap->enabled)
 			continue;
 
-		if (target->backoff.times > target->backoff.count) {
-			/* do not poll this time as we failed previously */
-			target->backoff.count++;
-			continue;
-		}
-		target->backoff.count = 0;
-
 		/* only poll target if we've got power and srst isn't asserted */
 		if (!power_dropout && !srst_asserted) {
 			/* polling may fail silently until the target has been examined */
 			retval = target_poll(target);
 			if (retval != ERROR_OK) {
-				/* 100ms polling interval. Increase interval between polling up to 5000ms */
-				if (target->backoff.times * polling_interval < 5000) {
-					target->backoff.times *= 2;
-					target->backoff.times++;
-				}
-
-				/* Tell GDB to halt the debugger. This allows the user to
-				 * run monitor commands to handle the situation.
-				 */
-				target_call_event_callbacks(target, TARGET_EVENT_GDB_HALT);
-			}
-			if (target->backoff.times > 0) {
 				LOG_USER("Polling target %s failed, trying to reexamine", target_name(target));
 				target_reset_examined(target);
 				retval = target_examine_one(target);
-				/* Target examination could have failed due to unstable connection,
-				 * but we set the examined flag anyway to repoll it later */
+				/* Target examination, we will retry on the next loop */
 				if (retval != ERROR_OK) {
-					target_set_examined(target);
-					LOG_USER("Examination failed, GDB will be halted. Polling again in %dms",
-						 target->backoff.times * polling_interval);
-					return retval;
+					target->retry_examine = true;
+					LOG_USER("Examination failed, will keep trying.");
+					continue;
 				}
 			}
-
-			/* Since we succeeded, we reset backoff count */
-			target->backoff.times = 0;
 		}
 	}
 
@@ -5228,6 +5271,9 @@ void target_handle_event(struct target *target, enum target_event e)
 	struct target_event_action *teap;
 	int retval;
 
+	if (target->state == TARGET_DISABLED)
+		return;
+
 	for (teap = target->event_action; teap; teap = teap->next) {
 		if (teap->event == e) {
 			LOG_DEBUG("target(%d): %s (%s) event: %d (%s) action: %s",
@@ -5966,6 +6012,10 @@ static int jim_target_reset(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 	struct command_context *cmd_ctx = current_command_context(interp);
 	assert(cmd_ctx);
 	struct target *target = get_current_target(cmd_ctx);
+
+	if (target->state == TARGET_DISABLED)
+		return JIM_OK;
+
 	if (target->has_tap && !target->tap->enabled)
 		return jim_target_tap_disabled(interp);
 
@@ -6101,6 +6151,44 @@ static int jim_target_invoke_event(Jim_Interp *interp, int argc, Jim_Obj *const 
 	assert(cmd_ctx);
 	struct target *target = get_current_target(cmd_ctx);
 	target_handle_event(target, n->value);
+	return JIM_OK;
+}
+
+static int jim_target_disable(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
+{
+	if (argc != 1) {
+		Jim_WrongNumArgs(interp, 1, argv, "[no parameters]");
+		return JIM_ERR;
+	}
+	struct command_context *cmd_ctx = current_command_context(interp);
+	assert(cmd_ctx);
+	struct target *target = get_current_target(cmd_ctx);
+	int retval = target_set_ignore(target, true);
+	if (retval != ERROR_OK) {
+		Jim_SetResultFormatted(interp, "hit error %d while disabling %s", retval,
+														target_name(target));
+		return JIM_ERR;
+	}
+	Jim_SetResultFormatted(interp, "%s is disabled", target_name(target));
+	return JIM_OK;
+}
+
+static int jim_target_enable(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
+{
+	if (argc != 1) {
+		Jim_WrongNumArgs(interp, 1, argv, "[no parameters]");
+		return JIM_ERR;
+	}
+	struct command_context *cmd_ctx = current_command_context(interp);
+	assert(cmd_ctx);
+	struct target *target = get_current_target(cmd_ctx);
+	int retval = target_set_ignore(target, false);
+	if (retval != ERROR_OK) {
+		Jim_SetResultFormatted(interp, "failed to enable %s: %d",
+														target_name(target), retval);
+		return JIM_ERR;
+	}
+	Jim_SetResultFormatted(interp, "%s is enabled", target_name(target));
 	return JIM_OK;
 }
 
@@ -6287,6 +6375,18 @@ static const struct command_registration target_instance_command_handlers[] = {
 		.jim_handler = jim_target_invoke_event,
 		.help = "invoke handler for specified event",
 		.usage = "event_name",
+	},
+	{
+		.name = "disable",
+		.mode = COMMAND_EXEC,
+		.jim_handler = jim_target_disable,
+		.help = "disable the target, it will be ignored until enable is called",
+	},
+	{
+		.name = "enable",
+		.mode = COMMAND_EXEC,
+		.jim_handler = jim_target_enable,
+		.help = "re-enable a target that was disabled",
 	},
 	COMMAND_REGISTRATION_DONE
 };
