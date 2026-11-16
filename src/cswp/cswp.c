@@ -74,6 +74,13 @@
 																				data. */
 #define MAX_NUM_SUBREQ						 4 /* worse case req is (8*n byte)+ 4 byte
 																				+ 2 byte + 1 byte = 4 */
+#define CSWP_RECONNECT_RETRIES_MAX	10	/* How many times should we attempt to
+																						reconnect after a disconnect */
+#define CSWP_RECONNECT_RETRIES_DLY	5		/* How long between retries */
+
+/* Extra error codes */
+#define ERROR_CHECK_LAST_CSWPERR	100
+
 
 /* Structure for subreqs in a large memory read/write request */
 typedef struct {
@@ -195,6 +202,10 @@ typedef struct cswp_conn {
 
 	void *client;			 /* Client context */
 	bool	enabled;			/* Flag indicating if CSWP is enabled and ready for use */
+	bool  reconnect;		/* Flag indicating we need to reconnect after an error */
+	int last_err;				/* SOME functions store the last CSWP error code in here
+											   only valid if you got ERROR_CHECK_LAST_CSWPERR return
+											   code. */
 
 	/* Function pointers to CSWP client API functions */
 	struct {
@@ -242,6 +253,12 @@ typedef struct {
 } cswp_conn_entry_t;
 
 static LIST_HEAD(cswp_connections);
+
+/*
+ * Forward declarations
+ */
+static int cswp_disable(cswp_conn_t* conn);
+static int cswp_enable(cswp_conn_t* conn);
 
 /*
  * Streaming trace targets the same probe as the synchronous debug client, so
@@ -795,14 +812,84 @@ cstrace_stream_stop(cswp_conn_t *conn)
 
 /**
  * -------------------------------------------------------------------------
+ * cswp_set_conn_last_error
+ *
+ * Stash the last CSWP error and return ERROR_CHECK_LAST_CSWPERR
+ * -------------------------------------------------------------------------
+ */
+static int
+cswp_set_conn_last_error(cswp_conn_t* conn, int cswp_err) {
+	conn->last_err = cswp_err;
+	return ERROR_CHECK_LAST_CSWPERR;
+}
+
+/**
+ * -------------------------------------------------------------------------
+ * cswp_get_conn_last_error
+ *
+ * Call if you got ERROR_CHECK_LAST_CSWPERR to get a meaningful message
+ * -------------------------------------------------------------------------
+ */
+static const char *
+cswp_get_conn_last_error(cswp_conn_t* conn) {
+	return conn->api.decode_error(conn->client, conn->last_err);
+}
+
+/**
+ * -------------------------------------------------------------------------
  * cswp_is_enabled
  *
- * Check if CSWP connection is enabled and active.
+ * Check if a CSWP connection was enabled. This does not mean the connection
+ * is still working, see cswp_check_connection() instead.
  * -------------------------------------------------------------------------
  */
 static inline bool
-cswp_is_enabled(cswp_conn_t* conn) {
+cswp_is_enabled (cswp_conn_t* conn) {
 	return ((conn) ? conn->enabled : false);
+}
+
+/**
+ * -------------------------------------------------------------------------
+ * cswp_check_connection
+ *
+ * Check if CSWP connection is enabled and active, if one was enabled and it
+ * is not working then try to re-establish it.
+ * -------------------------------------------------------------------------
+ */
+static inline bool
+cswp_check_connection (cswp_conn_t* conn) {
+	int retval, retry;
+
+	if (!conn)
+		return false;
+	if (!conn->enabled)
+		return false;
+	if (!conn->reconnect)
+		return true;
+	/* If here we need to tear down the connection and restart */
+	LOG_WARNING("CSWP connection lost, restoring.");
+	cswp_disable(conn);
+	/* Now that we cleared the error we must also clear reconnect */
+	conn->reconnect = false;
+	retry = 1;
+	while (1) {
+		retval = cswp_enable(conn);
+		/* Bail out if successful or too many retries */
+		if ((retval == ERROR_OK) || (retry > CSWP_RECONNECT_RETRIES_MAX))
+			break;
+		/* A reset or power cycle can take a long time... */
+		LOG_INFO("Trying reconnect in 5s (retry %d/%d)...", retry++,
+							CSWP_RECONNECT_RETRIES_MAX);
+		sleep(CSWP_RECONNECT_RETRIES_DLY);
+	}
+	if (retval != ERROR_OK) {
+		LOG_ERROR("CSWP connection lost and could not be restored.");
+		/* Request a clean shutdown */
+		raise(SIGTERM);
+		return false;
+	}
+	LOG_DEBUG("CSWP connection restored successfully.");
+	return true;
 }
 
 /**
@@ -881,12 +968,8 @@ static size_t
 cswp_get_dev_info(cswp_conn_t* conn, char** deviceList, size_t deviceListSize,
 									size_t deviceListEntrySize, char** deviceTypes,
 									size_t deviceTypeSize, size_t deviceTypeEntrySize) {
-	if (!conn) {
-		LOG_ERROR("CSWP connection is NULL.");
-		return ERROR_FAIL;
-	}
-	if (!cswp_is_enabled(conn)) {
-		LOG_ERROR("CSWP is not enabled.");
+	if (!cswp_check_connection(conn)) {
+		LOG_ERROR("CSWP connection is not ready.");
 		return ERROR_FAIL;
 	}
 
@@ -898,7 +981,8 @@ cswp_get_dev_info(cswp_conn_t* conn, char** deviceList, size_t deviceListSize,
 																		 deviceTypeSize, deviceTypeEntrySize);
 
 	if (retval != CSWP_SUCCESS) {
-		LOG_ERROR("Failed to get device information.");
+		LOG_ERROR("Failed to get device information: %s",
+								conn->api.decode_error(conn->client, retval));
 		return ERROR_FAIL;
 	}
 
@@ -915,12 +999,8 @@ cswp_get_dev_info(cswp_conn_t* conn, char** deviceList, size_t deviceListSize,
 static int
 cswp_get_dev_cap(cswp_conn_t* conn, uint32_t* capabilities,
 									uint32_t* capabilityData, uint32_t num_devices) {
-	if (!conn) {
-		LOG_ERROR("CSWP connection is NULL.");
-		return ERROR_FAIL;
-	}
-	if (!cswp_is_enabled(conn)) {
-		LOG_ERROR("CSWP is not enabled.");
+	if (!cswp_check_connection(conn)) {
+		LOG_ERROR("CSWP connection is not ready.");
 		return ERROR_FAIL;
 	}
 
@@ -930,8 +1010,8 @@ cswp_get_dev_cap(cswp_conn_t* conn, uint32_t* capabilities,
 	/* Start batch for cswp_get_device_capabilities */
 	retval = conn->api.batch_begin(conn->client, 1 /*abort on error*/);
 	if (retval != CSWP_SUCCESS) {
-		LOG_ERROR("Error [%d] in beginning batch for cswp_get_device_capabilities.",
-							retval);
+		LOG_ERROR("CSWP client batch creation request failed: %s",
+							conn->api.decode_error(conn->client, retval));
 		return ERROR_FAIL;
 	}
 	/* Create batch for cswp_get_device_capabilities */
@@ -940,16 +1020,17 @@ cswp_get_dev_cap(cswp_conn_t* conn, uint32_t* capabilities,
 																								&capabilities[i],
 																								&capabilityData[i]);
 		if (retval != CSWP_SUCCESS) {
-			LOG_ERROR("Error [%d] in creating batch for"
-								" cswp_get_device_capabilities.", retval);
+			LOG_ERROR("CSWP client get_device_capabilities failed: %s",
+								conn->api.decode_error(conn->client, retval));
 			return ERROR_FAIL;
 		}
 	}
 	/* Submit batch for cswp_get_device_capabilities */
 	retval = conn->api.batch_end(conn->client, &ops_completed);
 	if (retval != CSWP_SUCCESS) {
-		LOG_ERROR("Error [%d] Batch submission for cswp_get_device_capabilities"
-							" failed.", retval);
+		LOG_ERROR("CSWP client end of batch submission to get device"
+							" capabilities failed: %s",
+							conn->api.decode_error(conn->client, retval));
 		return ERROR_FAIL;
 	}
 
@@ -1000,8 +1081,9 @@ cswp_enable(cswp_conn_t* conn) {
 	if (retval == CSWP_FAILED) {
 		// If the interface was not cleanly shut down it might still be open
 		// attemp to close it.
-		LOG_WARNING("Failed to connect to CSWP server (%d), attempting to close any"
-							" previous session and try again...", retval);
+		LOG_WARNING("Failed to connect to CSWP server (%s), attempting to close any"
+								" previous session and try again...",
+								conn->api.decode_error(conn->client, retval));
 		conn->api.term(conn->client);
 		retval = conn->api.init(conn->client, clientID, ProtocolVersion,
 														&serverProtocolVersion, serverID, serverIDSize,
@@ -1047,6 +1129,7 @@ cswp_enable(cswp_conn_t* conn) {
 															deviceTypeEntrySize);
 	if (retval < ERROR_OK) {
 		LOG_ERROR("Failed to get device information.");
+		cswp_disable(conn);
 		return retval;
 	}
 	conn->num_devices = (size_t)retval;
@@ -1059,6 +1142,7 @@ cswp_enable(cswp_conn_t* conn) {
 														conn->num_devices);
 	if (retval != ERROR_OK) {
 		LOG_ERROR("Failed to get device capabilities.");
+		cswp_disable(conn);
 		return retval;
 	}
 
@@ -1074,7 +1158,9 @@ cswp_enable(cswp_conn_t* conn) {
 	/* Start batch for cswp_device_open */
 	retval = conn->api.batch_begin(conn->client, 1 /*abort on error*/);
 	if (retval != CSWP_SUCCESS) {
-		LOG_ERROR("Error [%d] in beginning batch for cswp_device_open.", retval);
+		LOG_ERROR("CSWP client batch creation request failed: %s",
+							conn->api.decode_error(conn->client, retval));
+		cswp_disable(conn);
 		return ERROR_FAIL;
 	}
 	/* Create batch for cswp_device_open */
@@ -1082,19 +1168,23 @@ cswp_enable(cswp_conn_t* conn) {
 		retval = conn->api.device_open(conn->client, i, deviceInfoList[i],
 																		deviceInfoSize);
 		if (retval != CSWP_SUCCESS) {
-			LOG_ERROR("Error [%d] in creating batch for cswp_device_open.", retval);
+			LOG_ERROR("CSWP client device_open failed: %s",
+								conn->api.decode_error(conn->client, retval));
+			cswp_disable(conn);
 			return ERROR_FAIL;
 		}
 	}
 	/* Submit batch for cswp_device_open */
 	retval = conn->api.batch_end(conn->client, &ops_completed);
 	if (retval != CSWP_SUCCESS) {
-		LOG_ERROR("Error [%d] Batch submission for cswp_device_open failed.",
-							retval);
+		LOG_ERROR("CSWP client end of batch submission to open devices failed: %s",
+							conn->api.decode_error(conn->client, retval));
+		cswp_disable(conn);
 		return ERROR_FAIL;
 	}
 	if (ops_completed != conn->num_devices) {
 		LOG_ERROR("Not all devices were opened.");
+		cswp_disable(conn);
 		return ERROR_FAIL;
 	}
 
@@ -1129,60 +1219,78 @@ cswp_enable(cswp_conn_t* conn) {
 static int
 cswp_disable(cswp_conn_t* conn) {
 	int retval = ERROR_OK;
+	int err;
 
 	if (!conn) {
-		LOG_ERROR("CSWP connection is NULL.");
+		LOG_DEBUG("Error: CSWP connection is NULL.");
 		return ERROR_FAIL;
 	}
 
 	/* If CSWP is enabled we close each device, otherwise we just send
 	 * the terminate command.
 	 */
-	if (cswp_is_enabled(conn)) {
+	if (cswp_is_enabled(conn) && (conn->devices != NULL)) {
 		uint32_t ops_completed = 0;
 
 		/* Start batch for cswp_device_close */
-		retval = conn->api.batch_begin(conn->client, 1 /*abort on error*/);
-		if (retval != CSWP_SUCCESS) {
-			LOG_ERROR("Error [%d] in beginning batch for cswp_device_close.", retval);
-			return ERROR_FAIL;
+		err = conn->api.batch_begin(conn->client, 1 /*abort on error*/);
+		if (err != CSWP_SUCCESS) {
+			LOG_DEBUG("Error: CSWP client batch creation request failed: %s",
+										conn->api.decode_error(conn->client, err));
+			retval = cswp_set_conn_last_error(conn, err);
 		}
-		/* Create batch for cswp_device_close */
-		for (uint32_t i = 0; (i < conn->num_devices); i++) {
-				retval = conn->api.device_close(conn->client, i);
-				if (retval != CSWP_SUCCESS) {
-					LOG_ERROR("Error [%d] in creating batch for cswp_device_close.",
-										retval);
-					return ERROR_FAIL;
+		if (retval == ERROR_OK) {
+			/* Create batch for cswp_device_close */
+			for (uint32_t i = 0; (i < conn->num_devices); i++) {
+				err = conn->api.device_close(conn->client, i);
+				if (err != CSWP_SUCCESS) {
+					LOG_DEBUG("Error: CSWP client device_close failed: %s",
+										conn->api.decode_error(conn->client, err));
+					retval = cswp_set_conn_last_error(conn, err);
+					break;
 				}
+			}
 		}
-		/* Submit batch for cswp_device_close */
-		retval = conn->api.batch_end(conn->client, &ops_completed);
-		if (retval != CSWP_SUCCESS) {
-			LOG_ERROR("Error [%d] Batch submission for cswp_device_close failed.",
-								retval);
-			return ERROR_FAIL;
+		if (retval == ERROR_OK) {
+			/* Submit batch for cswp_device_close */
+			err = conn->api.batch_end(conn->client, &ops_completed);
+			if (err != CSWP_SUCCESS) {
+				LOG_DEBUG("CSWP client end of batch submission to close devices failed:"
+									" %s", conn->api.decode_error(conn->client, err));
+				retval = cswp_set_conn_last_error(conn, err);
+			} else if (ops_completed != conn->num_devices) {
+				LOG_DEBUG("Not all devices were closed.");
+				retval = ERROR_FAIL;
+			} else {
+				LOG_DEBUG("All available devices are closed.");
+			}
 		}
-		if (ops_completed != conn->num_devices) {
-			LOG_ERROR("Not all devices were closed.");
-			return ERROR_FAIL;
+		/* Now release devices metadata */
+		while (conn->num_devices--) {
+			free((void *)conn->devices[conn->num_devices].name);
+			free((void *)conn->devices[conn->num_devices].type);
+			free((void *)conn->devices[conn->num_devices].info);
 		}
-		LOG_INFO("All available devices are closed.");
+		free(conn->devices);
+		conn->devices = NULL;
 	}
 
 	/* Stop CSWP server */
 	if (conn->api.term != NULL) {
-		retval = conn->api.term(conn->client);
-		if (retval != CSWP_SUCCESS) {
-			LOG_ERROR("Error [%d] in terminating CSWP server.", retval);
-			return ERROR_FAIL;
+		err = conn->api.term(conn->client);
+		if (err != CSWP_SUCCESS) {
+			LOG_DEBUG("Request to terminate CSWP session failed: %s",
+								conn->api.decode_error(conn->client, err));
+			retval = cswp_set_conn_last_error(conn, err);
 		}
-
-		LOG_INFO("Connection to the CSWP server attached to %s has been terminated",
-							cswp_conn_name(conn));
 	}
 
-	return ERROR_OK;
+	LOG_INFO("Connection to the CSWP server attached to %s has been terminated"
+						" %s.", cswp_conn_name(conn),
+						retval == ERROR_OK ? "successfully" : "with errors");
+	conn->enabled = false;
+
+	return retval;
 }
 
 /**
@@ -1311,8 +1419,9 @@ cswp_send_mem_req(cswp_conn_t* conn, mem_req_info* req_info, bool is_read) {
 
 	if (req_info->num_subreqs > 1) {
 		retval = conn->api.batch_begin(conn->client, 1 /*abort on error*/);
-		if (retval != CSWP_SUCCESS)
-			return ERROR_FAIL;
+		if (retval != CSWP_SUCCESS) {
+			return cswp_set_conn_last_error(conn, retval);
+		}
 	}
 
 	for (uint32_t i = 0; (i < req_info->num_subreqs); i++) {
@@ -1327,22 +1436,34 @@ cswp_send_mem_req(cswp_conn_t* conn, mem_req_info* req_info, bool is_read) {
 																					(uint32_t)(req_info->devID),
 																					address, size, accessSize, flags,
 																					buf, &bytes_read);
-			if ((retval != CSWP_SUCCESS) || (bytes_read != size))
+			if (retval != CSWP_SUCCESS) {
+				if (retval == CSWP_COMMS)
+					conn->reconnect = true;
+				return cswp_set_conn_last_error(conn, retval);
+			} else if (bytes_read != size) {
+				LOG_DEBUG("CSWP server returned %zuB, expected %zuB",	bytes_read, size);
 				return ERROR_FAIL;
+			}
 		} else {
 			retval = conn->api.device_mem_write(conn->client,
 																					(uint32_t)(req_info->devID),
 																					address, size, accessSize, flags,
 																					buf);
-			if (retval != CSWP_SUCCESS)
-				return ERROR_FAIL;
+			if (retval != CSWP_SUCCESS) {
+				return cswp_set_conn_last_error(conn, retval);;
+			}
 		}
 	}
 
 	if (req_info->num_subreqs > 1) {
 		uint32_t ops_completed = 0;
 		retval = conn->api.batch_end(conn->client, &ops_completed);
-		if ((retval != CSWP_SUCCESS) || (ops_completed != req_info->num_subreqs)) {
+		if (retval != CSWP_SUCCESS) {
+			return cswp_set_conn_last_error(conn, retval);;
+		} else if (ops_completed != req_info->num_subreqs) {
+			LOG_DEBUG("CSWP client batch submission for %s failed, submitted %" PRIu64
+								" requests, only %d acknowledged", is_read? "read": "write",
+								req_info->num_subreqs, ops_completed);
 			return ERROR_FAIL;
 		}
 	}
@@ -1371,7 +1492,6 @@ cswp_process_mem_req(cswp_conn_t* conn, mem_req_info* req_info, uint8_t *buf,
 																												req_info->total_bytes);
 
 	if (retval != ERROR_OK) {
-		LOG_ERROR("CSWP read/write req is invalid.");
 		return retval;
 	}
 
@@ -1445,7 +1565,7 @@ cswp_process_reg_req(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 																				num_32b_reg_acc, registerID,
 																				registerValues, num_32b_reg_acc);
 		if (retval != CSWP_SUCCESS) {
-			return ERROR_FAIL;
+			return cswp_set_conn_last_error(conn, retval);
 		}
 		/* Split the two 32b values into byte array */
 		h_u32_to_le(&buf[0], registerValues[0]);			/* First 4 bytes (low part) */
@@ -1462,7 +1582,7 @@ cswp_process_reg_req(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 																				num_32b_reg_acc, registerID,
 																				registerValues, num_32b_reg_acc);
 		if (retval != CSWP_SUCCESS) {
-			return ERROR_FAIL;
+			return cswp_set_conn_last_error(conn, retval);
 		}
 	}
 
@@ -1478,8 +1598,8 @@ int
 cswp_mem_ap_read(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 									uint32_t acc_bytes, uint32_t num_accesses, uint8_t* buf,
 									bool incr) {
-	if (!cswp_is_enabled(conn))	{
-		LOG_ERROR("CSWP is not enabled.");
+	if (!cswp_check_connection(conn)) {
+		LOG_ERROR("CSWP connection is not ready.");
 		return ERROR_FAIL;
 	}
 	if (devID >= conn->num_devices) {
@@ -1531,7 +1651,11 @@ cswp_mem_ap_read(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 	}
 
 	if (retval != ERROR_OK) {
-		LOG_DEBUG("CSWP read failed at 0x%" PRIx64 ": %d", address, retval);
+		if (retval == ERROR_CHECK_LAST_CSWPERR)
+			LOG_DEBUG("CSWP read failed at 0x%" PRIx64 ": %s", address,
+								cswp_get_conn_last_error(conn));
+		else
+			LOG_DEBUG("CSWP read failed at 0x%" PRIx64 ": %d", address, retval);
 		return ERROR_FAIL;
 	}
 
@@ -1554,8 +1678,8 @@ int
 cswp_mem_ap_write(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 									uint32_t acc_bytes, uint32_t num_accesses,
 									const uint8_t* buf, bool incr) {
-	if (!cswp_is_enabled(conn))	 {
-		LOG_ERROR("CSWP is not enabled.");
+	if (!cswp_check_connection(conn)) {
+		LOG_ERROR("CSWP connection is not ready.");
 		return ERROR_FAIL;
 	}
 	if (devID >= conn->num_devices) {
@@ -1611,7 +1735,11 @@ cswp_mem_ap_write(cswp_conn_t* conn, uint64_t devID, uint64_t address,
 	}
 
 	if (retval != ERROR_OK) {
-		LOG_DEBUG("CSWP write failed at 0x%" PRIx64 ": %d", address, retval);
+		if (retval == ERROR_CHECK_LAST_CSWPERR)
+			LOG_DEBUG("CSWP write failed at 0x%" PRIx64 ": %s", address,
+								cswp_get_conn_last_error(conn));
+		else
+			LOG_DEBUG("CSWP write failed at 0x%" PRIx64 ": %d", address, retval);
 		return ERROR_FAIL;
 	}
 
@@ -1714,8 +1842,12 @@ cswp_close_connection(cswp_conn_t* conn) {
 		LOG_DEBUG("Disable active CSWP connection...");
 		int retval = cswp_disable(conn);
 		if (retval != ERROR_OK) {
-			LOG_ERROR("Error [%d] in stopping CSWP server for connection.", retval);
-			return retval;
+			if (retval == ERROR_CHECK_LAST_CSWPERR) {
+				LOG_WARNING("Unable to stop CSWP connection cleanly: %s.",
+										cswp_get_conn_last_error(conn));
+			} else {
+				LOG_WARNING("Unable to stop CSWP connection cleanly, error %d.", retval);
+			}
 		}
 	}
 
@@ -1941,6 +2073,8 @@ COMMAND_HANDLER(handle_cswp_status_command) {
 
 	if (cswp_is_enabled(conn)) {
 		command_print(CMD, "CSWP Status: ENABLED");
+		if (conn->reconnect)
+			command_print(CMD, "	CONNECTION MUST BE RE-ESTABLISHED (COMM ERROR)");
 		command_print(CMD, "	Connection: %s %s",
 									conn->conn_params.type ? conn->conn_params.type : "unknown",
 									conn->conn_params.cfg_str ? conn->conn_params.cfg_str
