@@ -44,6 +44,7 @@ enum command_mode {
 };
 
 struct command_context;
+struct help_store;
 
 /** The type signature for command context's output handler. */
 typedef int (*command_output_handler_t)(struct command_context *context,
@@ -63,7 +64,7 @@ struct command_context {
 		 */
 	command_output_handler_t output_handler;
 	void *output_handler_priv;
-	struct list_head *help_list;
+	struct help_store *help;
 };
 
 struct command;
