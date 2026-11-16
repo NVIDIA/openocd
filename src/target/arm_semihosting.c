@@ -207,9 +207,8 @@ int arm_semihosting(struct target *target, int *retval)
 	if (is_arm7_9(target_to_arm7_9(target)) ||
 	    is_armv7a(armv7a)) {
 		uint32_t vbar = 0x00000000;
-
-		if (arm->core_mode != ARM_MODE_SVC)
-			return 0;
+		uint32_t expect_arm, expect_thumb;
+		bool at_svc, at_undef;
 
 		if (is_armv7a(armv7a)) {
 			struct arm_dpm *dpm = armv7a->arm.dpm;
@@ -229,11 +228,40 @@ int arm_semihosting(struct target *target, int *retval)
 			}
 		}
 
-		/* Check for PC == 0x00000008 or 0xffff0008: Supervisor Call vector. */
+		/*
+		 * Which vector the core stopped on decides which trap
+		 * instruction to expect. The Supervisor Call vector carries the
+		 * traditional SVC encodings; the undefined instruction vector
+		 * carries the HLT encodings from version 2.0 of the semihosting
+		 * specification, which are undefined on ARMv7 and so land there.
+		 * Both forms exist at the usual and the high vector base.
+		 */
 		r = arm->pc;
 		pc = buf_get_u32(r->value, 0, 32);
-		if (pc != (vbar + 0x00000008) && pc != 0xffff0008)
+
+		at_svc = (pc == (vbar + 0x00000008)) || (pc == 0xffff0008);
+		at_undef = (pc == (vbar + 0x00000004)) || (pc == 0xffff0004);
+
+		if (arm->semihosting_trap == ARM_SEMIHOSTING_TRAP_SVC)
+			at_undef = false;
+		else if (arm->semihosting_trap == ARM_SEMIHOSTING_TRAP_UNDEF)
+			at_svc = false;
+
+		if (at_svc) {
+			if (arm->core_mode != ARM_MODE_SVC)
+				return 0;
+
+			expect_arm = 0xEF123456;	/* SVC 0x123456 */
+			expect_thumb = 0xDFAB;		/* SVC 0xab */
+		} else if (at_undef) {
+			if (arm->core_mode != ARM_MODE_UND)
+				return 0;
+
+			expect_arm = 0xE10F0070;	/* HLT 0xF000 */
+			expect_thumb = 0xBABC;		/* HLT 0x3C */
+		} else {
 			return 0;
+		}
 
 		r = arm_reg_current(arm, 14);
 		lr = buf_get_u32(r->value, 0, 32);
@@ -260,8 +288,7 @@ int arm_semihosting(struct target *target, int *retval)
 				return 1;
 			insn = target_buffer_get_u16(target, insn_buf);
 
-			/* SVC 0xab */
-			if (insn != 0xDFAB)
+			if (insn != expect_thumb)
 				return arm_semihosting_pass_through(target, retval);
 		} else if (spsr & (1 << 24)) {
 			/* was in Jazelle mode */
@@ -276,8 +303,7 @@ int arm_semihosting(struct target *target, int *retval)
 				return 1;
 			insn = target_buffer_get_u32(target, insn_buf);
 
-			/* SVC 0x123456 */
-			if (insn != 0xEF123456)
+			if (insn != expect_arm)
 				return arm_semihosting_pass_through(target, retval);
 		}
 	} else if (is_armv7m(target_to_armv7m(target))) {

@@ -164,6 +164,21 @@ enum arm_vfp_version {
  * Cortex-M series cores do not support as many core states or shadowed
  * registers as traditional ARM cores, and only support Thumb2 instructions.
  */
+/**
+ * Which trap a semihosting call is expected to use on ARMv7-A/R.
+ *
+ * The SVC vector is the traditional choice and stays the default. Firmware
+ * that uses SVC for its own purposes cannot afford a catch on that vector,
+ * though, and the HLT encodings from version 2.0 of the semihosting
+ * specification are undefined instructions on ARMv7, so they arrive at the
+ * undefined instruction vector instead.
+ */
+enum arm_semihosting_trap {
+	ARM_SEMIHOSTING_TRAP_SVC = 0,
+	ARM_SEMIHOSTING_TRAP_UNDEF,
+	ARM_SEMIHOSTING_TRAP_BOTH,
+};
+
 struct arm {
 	unsigned int common_magic;
 
@@ -197,6 +212,12 @@ struct arm {
 	int arm_vfp_version;
 
 	int (*setup_semihosting)(struct target *target, int enable);
+
+	/** Which trap a semihosting call is expected to arrive through. */
+	enum arm_semihosting_trap semihosting_trap;
+
+	/** setup_semihosting() can arm a vector other than SVC. */
+	bool semihosting_trap_selectable;
 
 	/** Backpointer to the target. */
 	struct target *target;

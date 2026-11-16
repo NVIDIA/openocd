@@ -905,6 +905,68 @@ COMMAND_HANDLER(handle_armv4_5_reg_command)
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(handle_arm_semihosting_trap_command)
+{
+	struct target *target = get_current_target(CMD_CTX);
+	struct arm *arm = target_to_arm(target);
+	static const char * const name[] = { "svc", "undef", "both" };
+
+	if (!is_arm(arm)) {
+		command_print(CMD, "current target isn't an ARM");
+		return ERROR_FAIL;
+	}
+
+	if (CMD_ARGC > 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	if (CMD_ARGC == 1) {
+		enum arm_semihosting_trap previous = arm->semihosting_trap;
+		enum arm_semihosting_trap trap;
+
+		if (strcmp(CMD_ARGV[0], "svc") == 0) {
+			trap = ARM_SEMIHOSTING_TRAP_SVC;
+		} else if (strcmp(CMD_ARGV[0], "undef") == 0) {
+			trap = ARM_SEMIHOSTING_TRAP_UNDEF;
+		} else if (strcmp(CMD_ARGV[0], "both") == 0) {
+			trap = ARM_SEMIHOSTING_TRAP_BOTH;
+		} else {
+			return ERROR_COMMAND_SYNTAX_ERROR;
+		}
+
+		/*
+		 * A core whose setup only arms the SVC vector would never stop
+		 * on the undefined one, while detection would stop accepting
+		 * SVC, so the selection has to be one the setup can honour.
+		 */
+		if (trap != ARM_SEMIHOSTING_TRAP_SVC && !arm->semihosting_trap_selectable) {
+			command_print(CMD, "%s can only trap semihosting on the SVC vector",
+				target_name(target));
+			return ERROR_FAIL;
+		}
+
+		arm->semihosting_trap = trap;
+
+		/*
+		 * Re-arm so that changing this while semihosting is enabled
+		 * moves the catch rather than adding to it. Detection follows
+		 * semihosting_trap, so if the catch could not be moved it has
+		 * to keep describing the one that is still armed.
+		 */
+		if (target->semihosting && target->semihosting->is_active &&
+				arm->setup_semihosting) {
+			int ret = arm->setup_semihosting(target, 1);
+			if (ret != ERROR_OK) {
+				arm->semihosting_trap = previous;
+				return ret;
+			}
+		}
+	}
+
+	command_print(CMD, "semihosting trap: %s", name[arm->semihosting_trap]);
+
+	return ERROR_OK;
+}
+
 COMMAND_HANDLER(handle_arm_core_state_command)
 {
 	struct target *target = get_current_target(CMD_CTX);
@@ -1159,6 +1221,13 @@ const struct command_registration arm_all_profiles_command_handlers[] = {
 		.mode = COMMAND_EXEC,
 		.usage = "address [count ['thumb']]",
 		.help = "disassemble instructions",
+	},
+	{
+		.name = "semihosting_trap",
+		.handler = handle_arm_semihosting_trap_command,
+		.mode = COMMAND_ANY,
+		.usage = "['svc'|'undef'|'both']",
+		.help = "select which vector a semihosting call arrives through",
 	},
 	{
 		.chain = semihosting_common_handlers,

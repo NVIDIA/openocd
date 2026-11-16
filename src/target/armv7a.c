@@ -487,8 +487,21 @@ done:
 static int armv7a_setup_semihosting(struct target *target, int enable)
 {
 	struct armv7a_common *armv7a = target_to_armv7a(target);
-	uint32_t vcr;
+	uint32_t vcr, mask, others;
 	int ret;
+
+	switch (armv7a->arm.semihosting_trap) {
+	case ARM_SEMIHOSTING_TRAP_UNDEF:
+		mask = DBG_VCR_UNDEF_MASK;
+		break;
+	case ARM_SEMIHOSTING_TRAP_BOTH:
+		mask = DBG_VCR_SVC_MASK | DBG_VCR_UNDEF_MASK;
+		break;
+	case ARM_SEMIHOSTING_TRAP_SVC:
+	default:
+		mask = DBG_VCR_SVC_MASK;
+		break;
+	}
 
 	ret = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 					 armv7a->debug_base + CPUDBG_VCR,
@@ -498,16 +511,27 @@ static int armv7a_setup_semihosting(struct target *target, int enable)
 		return ret;
 	}
 
+	/*
+	 * Drop whatever this set before, so that switching the trap over while
+	 * semihosting is enabled cannot leave the previous vector armed. A
+	 * catch that was already set when semihosting set its own belongs to
+	 * someone else and survives both a switch and a disable.
+	 */
+	others = vcr & ~armv7a->semihosting_vcr;
+	vcr = others;
+
 	if (enable)
-		vcr |= DBG_VCR_SVC_MASK;
-	else
-		vcr &= ~DBG_VCR_SVC_MASK;
+		vcr |= mask;
 
 	ret = mem_ap_write_atomic_u32(armv7a->arm.debug_ap,
 					  armv7a->debug_base + CPUDBG_VCR,
 					  vcr);
-	if (ret < 0)
+	if (ret < 0) {
 		LOG_ERROR("Failed to write VCR register\n");
+		return ret;
+	}
+
+	armv7a->semihosting_vcr = enable ? (mask & ~others) : 0;
 
 	return ret;
 }
@@ -518,6 +542,7 @@ int armv7a_init_arch_info(struct target *target, struct armv7a_common *armv7a)
 	arm->arch_info = armv7a;
 	target->arch_info = &armv7a->arm;
 	arm->setup_semihosting = armv7a_setup_semihosting;
+	arm->semihosting_trap_selectable = true;
 	/*  target is useful in all function arm v4 5 compatible */
 	armv7a->arm.target = target;
 	armv7a->arm.common_magic = ARM_COMMON_MAGIC;

@@ -115,6 +115,9 @@ struct armv7a_common {
 	int (*post_debug_entry)(struct target *target);
 
 	void (*pre_restore_context)(struct target *target);
+
+	/* The DBGVCR bits semihosting set, as opposed to ones it found set. */
+	uint32_t semihosting_vcr;
 };
 
 static inline struct armv7a_common *
@@ -176,6 +179,7 @@ static inline bool is_armv7a(struct armv7a_common *armv7a)
 #define DBG_VCR_DATA_ABORT_MASK	((1 << 28) | (1 << 4))
 #define DBG_VCR_PREF_ABORT_MASK	((1 << 27) | (1 << 3))
 #define DBG_VCR_SVC_MASK	((1 << 26) | (1 << 2))
+#define DBG_VCR_UNDEF_MASK	((1 << 25) | (1 << 1))
 
 /* Masks for Multiprocessor Affinity Register */
 #define MPIDR_MP_EXT		(1UL << 31)
