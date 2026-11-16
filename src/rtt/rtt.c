@@ -79,6 +79,13 @@ static int read_channel_callback(void *user_data)
 	if (ret != ERROR_OK) {
 		target_unregister_timer_callback(&read_channel_callback, NULL);
 		rtt.source.stop(rtt.target, NULL);
+		/*
+		 * Polling has been given up on, so this is no longer started.
+		 * Leaving the flag set would make rtt_start() report success
+		 * without registering the callback again, leaving no way to
+		 * recover short of rtt_stop() first.
+		 */
+		rtt.started = false;
 		return ret;
 	}
 
