@@ -925,6 +925,7 @@ static int target_set_ignore(struct target *target, bool on) {
 		target->state = TARGET_DISABLED;
 	} else {
 		/* Force re-examining the target */
+		target->state = TARGET_UNKNOWN;
 		retval = target_examine_one(target);
 		/* ERROR_WAIT is acceptable once a target is enabled, target is not
 		 * ready but enabled. */
