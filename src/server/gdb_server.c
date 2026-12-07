@@ -1018,11 +1018,14 @@ static int gdb_new_connection(struct connection *connection)
 	/* output goes through gdb connection */
 	command_set_output_handler(connection->cmd_ctx, gdb_output, connection);
 
-	/* we must remove all breakpoints registered to the target as a previous
-	 * GDB session could leave dangling breakpoints if e.g. communication
-	 * timed out.
+	/* Clean up any breakpoints left by a previous GDB session. Keep the
+	 * connection usable if the target must be halted before retrying.
 	 */
-	breakpoint_clear_target(target);
+	retval = breakpoint_clear_target(target);
+	if (retval != ERROR_OK)
+		LOG_TARGET_WARNING(target,
+			"GDB attach: breakpoint cleanup incomplete (rc=%d)",
+				retval);
 	watchpoint_clear_target(target);
 
 	/* Since version 3.95 (gdb-19990504), with the exclusion of 6.5~6.8, GDB
@@ -1809,8 +1812,10 @@ static int gdb_breakpoint_watchpoint_packet(struct connection *connection,
 				} else
 					gdb_put_packet(connection, "OK", 2);
 			} else {
-				breakpoint_remove(target, address);
-				gdb_put_packet(connection, "OK", 2);
+				retval = breakpoint_remove(target, address);
+				if (retval != ERROR_OK)
+					return gdb_error(connection, retval);
+				return gdb_put_packet(connection, "OK", 2);
 			}
 			break;
 		case 2:
@@ -3225,7 +3230,11 @@ static void gdb_restart_inferior(struct connection *connection, const char *pack
 	struct gdb_connection *gdb_con = connection->priv;
 	struct target *target = get_target_from_connection(connection);
 
-	breakpoint_clear_target(target);
+	int rc = breakpoint_clear_target(target);
+	if (rc != ERROR_OK)
+		LOG_TARGET_WARNING(target,
+			"GDB restart: breakpoint cleanup incomplete (rc=%d)",
+				rc);
 	watchpoint_clear_target(target);
 	command_run_linef(connection->cmd_ctx, "ocd_gdb_restart %s",
 			target_name(target));

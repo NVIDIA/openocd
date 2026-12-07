@@ -105,12 +105,13 @@ static int cortex_a_restore_cp15_control_reg(struct target *target)
 	struct armv7a_common *armv7a = target_to_armv7a(target);
 
 	if (cortex_a->cp15_control_reg != cortex_a->cp15_control_reg_curr) {
-		cortex_a->cp15_control_reg_curr = cortex_a->cp15_control_reg;
-		/* LOG_INFO("cp15_control_reg: %8.8" PRIx32, cortex_a->cp15_control_reg); */
 		retval = armv7a->arm.mcr(target, 15,
 				0, 0,	/* op1, op2 */
 				1, 0,	/* CRn, CRm */
 				cortex_a->cp15_control_reg);
+		if (retval == ERROR_OK)
+			cortex_a->cp15_control_reg_curr =
+				cortex_a->cp15_control_reg;
 	}
 	return retval;
 }
@@ -982,20 +983,15 @@ static int cortex_a_internal_restore(struct target *target, int current,
 	arm->pc->valid = true;
 
 	/* restore dpm_mode at system halt */
-	arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_ANY);
-	/* called it now before restoring context because it uses cpu
-	 * register r0 for restoring cp15 control register */
+	retval = arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_ANY);
+	if (retval != ERROR_OK)
+		return retval;
+	/* Restore CP15 before the register context, since the restore uses
+	 * r0. */
 	retval = cortex_a_restore_cp15_control_reg(target);
 	if (retval != ERROR_OK)
 		return retval;
 	retval = cortex_a_restore_context(target, handle_breakpoints);
-	if (retval != ERROR_OK)
-		return retval;
-	target->debug_reason = DBG_REASON_NOTHALTED;
-	target->state = TARGET_RUNNING;
-
-	/* registers are now invalid */
-	register_cache_invalidate(arm->core_cache);
 
 #if 0
 	/* the front-end may request us not to handle breakpoints */
@@ -1044,51 +1040,46 @@ static int cortex_a_internal_restart(struct target *target)
 	retval = mem_ap_write_atomic_u32(armv7a->arm.debug_ap,
 			armv7a->debug_base + CPUDBG_DRCR, DRCR_RESTART |
 			DRCR_CLEAR_EXCEPTIONS);
-	if (retval != ERROR_OK)
-		return retval;
-
-	dscr = 0; /* force read of dscr */
-	retval = cortex_a_wait_dscr_bits(target, DSCR_CORE_RESTARTED,
-			DSCR_CORE_RESTARTED, &dscr);
-	if (retval != ERROR_OK) {
-		LOG_ERROR("Error waiting for resume");
-		return retval;
+	if (retval == ERROR_OK) {
+		dscr = 0; /* force read of dscr */
+		retval = cortex_a_wait_dscr_bits(target, DSCR_CORE_RESTARTED,
+				DSCR_CORE_RESTARTED, &dscr);
 	}
-
-	target->debug_reason = DBG_REASON_NOTHALTED;
-	target->state = TARGET_RUNNING;
-
-	/* registers are now invalid */
+	/* A failed restart transaction can still have reached the core. */
+	target->state = retval == ERROR_OK ? TARGET_RUNNING : TARGET_UNKNOWN;
+	target->debug_reason = retval == ERROR_OK ? DBG_REASON_NOTHALTED :
+		DBG_REASON_UNDEFINED;
 	register_cache_invalidate(arm->core_cache);
-
-	return ERROR_OK;
+	if (retval != ERROR_OK)
+		LOG_TARGET_ERROR(target, "could not confirm core restart");
+	return retval;
 }
 
-static int cortex_a_restore_smp(struct target *target, int handle_breakpoints)
+static bool cortex_a_smp_halted_peer(struct target *target, struct target *peer)
 {
-	int retval = 0;
-	struct target_list *head;
-	target_addr_t address;
+	return target != peer && peer->state == TARGET_HALTED &&
+		target_was_examined(peer);
+}
 
-	foreach_smp_target(head, target->smp_targets) {
-		struct target *curr = head->target;
-		if ((curr != target) && (curr->state != TARGET_RUNNING)
-			&& target_was_examined(curr)) {
-			/*  resume current address , not in step mode */
-			retval += cortex_a_internal_restore(curr, 1, &address,
-					handle_breakpoints, 0);
-			retval += cortex_a_internal_restart(curr);
-		}
+static int cortex_a_resume_allowed(struct target *target)
+{
+	if (target_to_cortex_a(target)->debug_write_uncertain) {
+		LOG_TARGET_ERROR(target, "debug write restoration is "
+			"unconfirmed; refusing resume");
+		return ERROR_FAIL;
 	}
-	return retval;
+	return ERROR_OK;
 }
 
 static int cortex_a_resume(struct target *target, int current,
 	target_addr_t address, int handle_breakpoints, int debug_execution)
 {
-	int retval = 0;
+	int retval = cortex_a_resume_allowed(target);
+	if (retval != ERROR_OK)
+		return retval;
 	/* dummy resume for smp toggle in order to reduce gdb impact  */
-	if ((target->smp) && (target->gdb_service->core[1] != -1)) {
+	if (target->smp && target->gdb_service && target->gdb_service->core[1]
+		!= -1) {
 		/*   simulate a start and halt of target */
 		target->gdb_service->target = NULL;
 		target->gdb_service->core[0] = target->gdb_service->core[1];
@@ -1096,14 +1087,45 @@ static int cortex_a_resume(struct target *target, int current,
 		target_call_event_callbacks(target, TARGET_EVENT_RESUMED);
 		return 0;
 	}
-	cortex_a_internal_restore(target, current, &address, handle_breakpoints, debug_execution);
+	struct target_list *head;
 	if (target->smp) {
-		target->gdb_service->core[0] = -1;
-		retval = cortex_a_restore_smp(target, handle_breakpoints);
-		if (retval != ERROR_OK)
-			return retval;
+		foreach_smp_target(head, target->smp_targets) {
+			if (!cortex_a_smp_halted_peer(target, head->target))
+				continue;
+			retval = cortex_a_resume_allowed(head->target);
+			if (retval != ERROR_OK)
+				return retval;
+		}
 	}
-	cortex_a_internal_restart(target);
+	retval = cortex_a_internal_restore(target, current, &address,
+		handle_breakpoints, debug_execution);
+	if (retval != ERROR_OK)
+		return retval;
+	if (target->smp) {
+		/* Restore every halted peer before any member of the group
+		 * restarts. */
+		foreach_smp_target(head, target->smp_targets) {
+			target_addr_t peer_pc;
+			if (!cortex_a_smp_halted_peer(target, head->target))
+				continue;
+			retval = cortex_a_internal_restore(head->target, 1,
+				&peer_pc, handle_breakpoints, 0);
+			if (retval != ERROR_OK)
+				return retval;
+		}
+		if (target->gdb_service)
+			target->gdb_service->core[0] = -1;
+		foreach_smp_target(head, target->smp_targets) {
+			if (!cortex_a_smp_halted_peer(target, head->target))
+				continue;
+			retval = cortex_a_internal_restart(head->target);
+			if (retval != ERROR_OK)
+				return retval;
+		}
+	}
+	retval = cortex_a_internal_restart(target);
+	if (retval != ERROR_OK)
+		return retval;
 
 	if (!debug_execution) {
 		target->state = TARGET_RUNNING;
@@ -1630,6 +1652,54 @@ static void cortex_a_release_wrp(struct target *target, int wrp_i)
 	wrp->used = false;
 }
 
+static int cortex_a_sync_breakpoint(struct target *target, target_addr_t addr,
+		uint32_t len)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	struct armv7a_cache_common *cache = &armv7a->armv7a_mmu.armv7a_cache;
+	int dc = ERROR_OK;
+	int ic = ERROR_OK;
+	if (cache->d_u_cache_enabled)
+		dc = armv7a_l1_d_cache_inval_virt(target, addr, len);
+	if (cache->i_cache_enabled)
+		ic = armv7a_l1_i_cache_inval_virt(target, addr, len);
+	return dc == ERROR_OK ? ic : dc;
+}
+
+static int cortex_a_store_breakpoint(struct target *target,
+	const struct breakpoint *bp,
+	const uint8_t *bytes)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	target_addr_t addr = bp->address & ~((target_addr_t)1);
+	int rc = ERROR_OK;
+	if (armv7a->is_armv7r ||
+		!armv7a->armv7a_mmu.armv7a_cache.auto_cache_enabled)
+		rc = armv7a_cache_flush_virt(target, addr, bp->length);
+	if (armv7a->is_armv7r && rc != ERROR_OK)
+		return rc;
+	cortex_a->breakpoint_store = armv7a->is_armv7r;
+	rc = target_write_memory(target, addr, bp->length, 1, bytes);
+	cortex_a->breakpoint_store = false;
+	if (rc != ERROR_OK)
+		return rc;
+	int sync = cortex_a_sync_breakpoint(target, addr, bp->length);
+	return armv7a->is_armv7r ? sync : ERROR_OK;
+}
+
+static int cortex_a_verify_breakpoint(struct target *target,
+	const struct breakpoint *bp,
+	const uint8_t *bytes)
+{
+	uint8_t back[4];
+	int rc = target_read_memory(target, bp->address & ~((target_addr_t)1),
+		bp->length, 1, back);
+	if (rc != ERROR_OK)
+		return rc;
+	return memcmp(back, bytes, bp->length) ? ERROR_FAIL : ERROR_OK;
+}
+
 static int cortex_a_set_breakpoint(struct target *target,
 	struct breakpoint *breakpoint, uint8_t matchmode)
 {
@@ -1683,18 +1753,20 @@ static int cortex_a_set_breakpoint(struct target *target,
 		if (breakpoint->length == 2)
 			buf_set_u32(code, 0, 32, ARMV5_T_BKPT(0x11));
 		else
-		/* length == 3: Thumb-2 breakpoint, actual encoding is
-		 * a regular Thumb BKPT instruction but we replace a
-		 * 32bit Thumb-2 instruction, so fix-up the breakpoint
-		 * length
-		 */
+		/* Thumb-2 uses a Thumb BKPT. On R5 only patch its first
+		 * halfword, so a retry is a single aligned store even at an odd
+		 * halfword. */
 		if (breakpoint->length == 3) {
 			buf_set_u32(code, 0, 32, ARMV5_T_BKPT(0x11));
-			breakpoint->length = 4;
+			breakpoint->length = armv7a->is_armv7r ? 2 : 4;
 		} else
 			/* length == 4, normal ARM breakpoint */
 			buf_set_u32(code, 0, 32, ARMV5_BKPT(0x11));
 
+		if (armv7a->is_armv7r && (cortex_a->debug_write_uncertain ||
+				breakpoint->address > UINT32_MAX -
+					breakpoint->length))
+			return ERROR_TARGET_INVALID;
 		retval = target_read_memory(target,
 				breakpoint->address & 0xFFFFFFFE,
 				breakpoint->length, 1,
@@ -1702,23 +1774,41 @@ static int cortex_a_set_breakpoint(struct target *target,
 		if (retval != ERROR_OK)
 			return retval;
 
-		/* make sure data cache is cleaned & invalidated down to PoC */
-		if (!armv7a->armv7a_mmu.armv7a_cache.auto_cache_enabled) {
-			armv7a_cache_flush_virt(target, breakpoint->address,
-						breakpoint->length);
+		retval = cortex_a_store_breakpoint(target, breakpoint, code);
+		if (armv7a->is_armv7r) {
+			if (retval == ERROR_OK)
+				retval = cortex_a_verify_breakpoint(target,
+					breakpoint, code);
+			if (retval != ERROR_OK) {
+				if (cortex_a->debug_write_uncertain)
+					return ERROR_FAIL;
+				int restore = cortex_a_verify_breakpoint(target,
+					breakpoint, breakpoint->orig_instr);
+				if (restore != ERROR_OK)
+					restore = cortex_a_store_breakpoint(
+					    target, breakpoint,
+					    breakpoint->orig_instr);
+				if (restore == ERROR_OK)
+					restore = cortex_a_sync_breakpoint(
+					    target, breakpoint->address,
+					    breakpoint->length);
+				if (restore == ERROR_OK)
+					restore = cortex_a_verify_breakpoint(
+					    target, breakpoint,
+					    breakpoint->orig_instr);
+				if (restore == ERROR_OK)
+					return
+					    ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+				cortex_a->debug_write_uncertain = true;
+				LOG_TARGET_ERROR(target, "could not confirm "
+					"breakpoint rollback at "
+					TARGET_ADDR_FMT,
+					breakpoint->address);
+				return ERROR_FAIL;
+			}
 		}
-
-		retval = target_write_memory(target,
-				breakpoint->address & 0xFFFFFFFE,
-				breakpoint->length, 1, code);
 		if (retval != ERROR_OK)
 			return retval;
-
-		/* update i-cache at breakpoint location */
-		armv7a_l1_d_cache_inval_virt(target, breakpoint->address,
-					breakpoint->length);
-		armv7a_l1_i_cache_inval_virt(target, breakpoint->address,
-						 breakpoint->length);
 
 		breakpoint->is_set = true;
 	}
@@ -1863,131 +1953,84 @@ static int cortex_a_set_hybrid_breakpoint(struct target *target, struct breakpoi
 	return ERROR_OK;
 }
 
-static int cortex_a_unset_breakpoint(struct target *target, struct breakpoint *breakpoint)
+/* A hybrid breakpoint links an address comparator to a context comparator. */
+static int cortex_a_brps_needed(const struct breakpoint *breakpoint)
 {
-	int retval;
+	return (breakpoint->address != 0 && breakpoint->asid != 0) ? 2 : 1;
+}
+
+static int cortex_a_disable_breakpoint_brps(struct target *target,
+	const struct breakpoint *breakpoint)
+{
 	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
 	struct armv7a_common *armv7a = &cortex_a->armv7a_common;
-	struct cortex_a_brp *brp_list = cortex_a->brp_list;
+	int count = cortex_a_brps_needed(breakpoint);
+	unsigned int slot[2] = { breakpoint->number };
+	if (count == 2)
+		slot[1] = breakpoint->linked_brp;
+	for (int i = 0; i < count; i++) {
+		if (slot[i] >= (unsigned int)cortex_a->brp_num ||
+			!cortex_a->brp_list[slot[i]].used) {
+			LOG_TARGET_ERROR(target, "breakpoint does not own "
+				"comparator %u", slot[i]);
+			return ERROR_FAIL;
+		}
+	}
+
+	/* Keep both halves of a linked pair reserved even if one disable
+	 * succeeds. BVR need not be cleared: an inactive comparator cannot
+	 * match, and setup writes a new value before enabling it again. */
+	for (int i = 0; i < count; i++) {
+		struct cortex_a_brp *brp = &cortex_a->brp_list[slot[i]];
+		int rc = cortex_a_dap_write_memap_register_u32(target,
+				armv7a->debug_base + CPUDBG_BCR_BASE + 4 *
+					brp->brpn, 0);
+		if (rc != ERROR_OK)
+			return rc;
+	}
+	for (int i = 0; i < count; i++) {
+		struct cortex_a_brp *brp = &cortex_a->brp_list[slot[i]];
+		brp->used = false;
+		brp->value = 0;
+		brp->control = 0;
+	}
+	return ERROR_OK;
+}
+
+static int cortex_a_unset_breakpoint(struct target *target, struct breakpoint *breakpoint)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct armv7a_common *armv7a = &cortex_a->armv7a_common;
 
 	if (!breakpoint->is_set) {
 		LOG_WARNING("breakpoint not set");
 		return ERROR_OK;
 	}
 
+	int retval;
 	if (breakpoint->type == BKPT_HARD) {
-		if ((breakpoint->address != 0) && (breakpoint->asid != 0)) {
-			int brp_i = breakpoint->number;
-			int brp_j = breakpoint->linked_brp;
-			if (brp_i >= cortex_a->brp_num) {
-				LOG_DEBUG("Invalid BRP number in breakpoint");
-				return ERROR_OK;
-			}
-			LOG_DEBUG("rbp %i control 0x%0" PRIx32 " value 0x%0" PRIx32, brp_i,
-				brp_list[brp_i].control, brp_list[brp_i].value);
-			brp_list[brp_i].used = false;
-			brp_list[brp_i].value = 0;
-			brp_list[brp_i].control = 0;
-			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-					+ CPUDBG_BCR_BASE + 4 * brp_list[brp_i].brpn,
-					brp_list[brp_i].control);
-			if (retval != ERROR_OK)
-				return retval;
-			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-					+ CPUDBG_BVR_BASE + 4 * brp_list[brp_i].brpn,
-					brp_list[brp_i].value);
-			if (retval != ERROR_OK)
-				return retval;
-			if ((brp_j < 0) || (brp_j >= cortex_a->brp_num)) {
-				LOG_DEBUG("Invalid BRP number in breakpoint");
-				return ERROR_OK;
-			}
-			LOG_DEBUG("rbp %i control 0x%0" PRIx32 " value 0x%0" PRIx32, brp_j,
-				brp_list[brp_j].control, brp_list[brp_j].value);
-			brp_list[brp_j].used = false;
-			brp_list[brp_j].value = 0;
-			brp_list[brp_j].control = 0;
-			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-					+ CPUDBG_BCR_BASE + 4 * brp_list[brp_j].brpn,
-					brp_list[brp_j].control);
-			if (retval != ERROR_OK)
-				return retval;
-			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-					+ CPUDBG_BVR_BASE + 4 * brp_list[brp_j].brpn,
-					brp_list[brp_j].value);
-			if (retval != ERROR_OK)
-				return retval;
+		retval = cortex_a_disable_breakpoint_brps(target, breakpoint);
+		if (retval == ERROR_OK)
 			breakpoint->linked_brp = 0;
-			breakpoint->is_set = false;
-			return ERROR_OK;
-
-		} else {
-			int brp_i = breakpoint->number;
-			if (brp_i >= cortex_a->brp_num) {
-				LOG_DEBUG("Invalid BRP number in breakpoint");
-				return ERROR_OK;
-			}
-			LOG_DEBUG("rbp %i control 0x%0" PRIx32 " value 0x%0" PRIx32, brp_i,
-				brp_list[brp_i].control, brp_list[brp_i].value);
-			brp_list[brp_i].used = false;
-			brp_list[brp_i].value = 0;
-			brp_list[brp_i].control = 0;
-			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-					+ CPUDBG_BCR_BASE + 4 * brp_list[brp_i].brpn,
-					brp_list[brp_i].control);
-			if (retval != ERROR_OK)
-				return retval;
-			retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-					+ CPUDBG_BVR_BASE + 4 * brp_list[brp_i].brpn,
-					brp_list[brp_i].value);
-			if (retval != ERROR_OK)
-				return retval;
-			breakpoint->is_set = false;
-			return ERROR_OK;
-		}
 	} else {
-
-		/* make sure data cache is cleaned & invalidated down to PoC */
-		if (!armv7a->armv7a_mmu.armv7a_cache.auto_cache_enabled) {
-			armv7a_cache_flush_virt(target, breakpoint->address,
-						breakpoint->length);
+		retval = cortex_a_store_breakpoint(target, breakpoint,
+			breakpoint->orig_instr);
+		if (armv7a->is_armv7r) {
+			if (retval == ERROR_OK)
+				retval = cortex_a_verify_breakpoint(target,
+					breakpoint, breakpoint->orig_instr);
+			if (retval != ERROR_OK) {
+				cortex_a->debug_write_uncertain = true;
+				LOG_TARGET_ERROR(target, "could not confirm "
+					"instruction restore at "
+					TARGET_ADDR_FMT,
+					breakpoint->address);
+			}
 		}
-
-		/* restore original instruction (kept in target endianness) */
-		if (breakpoint->length == 4) {
-			retval = target_write_memory(target,
-					breakpoint->address & 0xFFFFFFFE,
-					4, 1, breakpoint->orig_instr);
-			if (retval != ERROR_OK)
-				return retval;
-		} else {
-			retval = target_write_memory(target,
-					breakpoint->address & 0xFFFFFFFE,
-					2, 1, breakpoint->orig_instr);
-			if (retval != ERROR_OK)
-				return retval;
-		}
-
-		/* update i-cache at breakpoint location */
-		armv7a_l1_d_cache_inval_virt(target, breakpoint->address,
-						 breakpoint->length);
-		armv7a_l1_i_cache_inval_virt(target, breakpoint->address,
-						 breakpoint->length);
 	}
-	breakpoint->is_set = false;
-
-	return ERROR_OK;
-}
-
-/*
- * Comparators a hardware breakpoint holds while it is set. A hybrid one
- * matches an address and a context ID together, so it links two, as
- * cortex_a_set_hybrid_breakpoint() does. unset tells it apart by the same
- * test.
- */
-static int cortex_a_brps_needed(const struct breakpoint *breakpoint)
-{
-	return (breakpoint->address != 0 && breakpoint->asid != 0) ? 2 : 1;
+	if (retval == ERROR_OK)
+		breakpoint->is_set = false;
+	return retval;
 }
 
 static int cortex_a_add_breakpoint(struct target *target,
@@ -2001,7 +2044,48 @@ static int cortex_a_add_breakpoint(struct target *target,
 		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 	}
 
+	const uint32_t length = breakpoint->length;
+
+	/*
+	 * While a hardware breakpoint can stand in, a software one that
+	 * cannot be written is not an error, so keep its faults quiet.
+	 */
+	const bool can_fall_back = target_to_armv7a(target)->is_armv7r &&
+		breakpoint->type == BKPT_SOFT && cortex_a->brp_num_available >
+			1;
+
+	cortex_a->quiet_data_abort = can_fall_back;
 	retval = cortex_a_set_breakpoint(target, breakpoint, 0x00);	/* Exact match */
+	cortex_a->quiet_data_abort = false;
+
+	/*
+	 * Memory that cannot be written still takes a hardware breakpoint,
+	 * as long as one comparator stays free for single-stepping, which
+	 * continuing from any breakpoint needs. The breakpoint is a hardware
+	 * one from here on, so removing it frees the comparator.
+	 */
+	if (retval == ERROR_TARGET_RESOURCE_NOT_AVAILABLE && can_fall_back) {
+		/* A software breakpoint request reaches only the first SMP
+		 * target. A comparator on that target cannot stop its peers. */
+		if (target->smp && !list_is_singular(target->smp_targets)) {
+			LOG_TARGET_ERROR(target, "cannot fall back to a "
+				"hardware breakpoint in an SMP group; use "
+				"hbreak");
+			return retval;
+		}
+		LOG_TARGET_INFO(target, "memory at " TARGET_ADDR_FMT
+			" cannot be written, using a hardware breakpoint",
+			breakpoint->address);
+		breakpoint->type = BKPT_HARD;
+		/* A Thumb-2 instruction is matched by its first halfword. */
+		breakpoint->length = (length == 3) ? 2 : length;
+		retval = cortex_a_set_breakpoint(target, breakpoint, 0x00);
+		if (retval != ERROR_OK) {
+			breakpoint->type = BKPT_SOFT;
+			breakpoint->length = length;
+		}
+	}
+
 	if ((retval == ERROR_OK) && (breakpoint->type == BKPT_HARD))
 		cortex_a->brp_num_available--;
 
@@ -2059,7 +2143,9 @@ static int cortex_a_remove_breakpoint(struct target *target, struct breakpoint *
 #endif
 
 	if (breakpoint->is_set) {
-		cortex_a_unset_breakpoint(target, breakpoint);
+		int rc = cortex_a_unset_breakpoint(target, breakpoint);
+		if (rc != ERROR_OK)
+			return rc;
 		if (breakpoint->type == BKPT_HARD)
 			cortex_a->brp_num_available += cortex_a_brps_needed(breakpoint);
 	}
@@ -2628,8 +2714,10 @@ static int cortex_a_write_cpu_memory_fast(struct target *target,
 
 static int cortex_a_write_cpu_memory(struct target *target,
 	uint32_t address, uint32_t size,
-	uint32_t count, const uint8_t *buffer)
+	uint32_t count, const uint8_t *buffer, bool *permission_fault)
 {
+	if (permission_fault)
+		*permission_fault = false;
 	/* Write memory through the CPU. */
 	int retval, final_retval;
 	struct armv7a_common *armv7a = target_to_armv7a(target);
@@ -2743,15 +2831,36 @@ static int cortex_a_write_cpu_memory(struct target *target,
 			/* Final return value will reflect cause of fault. */
 			retval = cortex_a_read_dfar_dfsr(target, &fault_dfar, &fault_dfsr, &dscr);
 			if (retval == ERROR_OK) {
-				LOG_ERROR("data abort at 0x%08" PRIx32 ", dfsr = 0x%08" PRIx32, fault_dfar, fault_dfsr);
+				if (target_to_cortex_a(target)->quiet_data_abort
+					)
+					LOG_DEBUG("data abort at 0x%08" PRIx32
+					    ", dfsr = 0x%08" PRIx32, fault_dfar,
+					    fault_dfsr);
+				else
+					LOG_ERROR("data abort at 0x%08" PRIx32
+					    ", dfsr = 0x%08" PRIx32, fault_dfar,
+					    fault_dfsr);
 				final_retval = cortex_a_dfsr_to_error_code(fault_dfsr);
+				if (permission_fault && !(fault_dscr &
+					DSCR_STICKY_ABORT_IMPRECISE))
+					*permission_fault = fault_dfar ==
+					    address && (fault_dfsr & 0x40fU) ==
+					    0x0dU;
 			} else
 				final_retval = retval;
 		}
 		/* Fault destroyed DFAR/DFSR; restore them. */
 		retval = cortex_a_write_dfar_dfsr(target, orig_dfar, orig_dfsr, &dscr);
-		if (retval != ERROR_OK)
+		if (retval != ERROR_OK) {
+			if (permission_fault)
+				*permission_fault = false;
 			LOG_ERROR("error restoring dfar/dfsr - dscr = 0x%08" PRIx32, dscr);
+			if (target_to_cortex_a(target)->breakpoint_store) {
+				target_to_cortex_a(
+					target)->debug_write_uncertain = true;
+				final_retval = retval;
+			}
+		}
 	}
 
 	/* Handle asynchronous data faults. */
@@ -3129,6 +3238,90 @@ static int cortex_a_read_memory(struct target *target, target_addr_t address,
 	return retval;
 }
 
+/*
+ * Write memory through a Cortex-R core with its MPU switched off. The MPU
+ * also sets the memory attributes, which switching it off changes, so clean
+ * and invalidate the data cache lines around the write, whichever way it went,
+ * and invalidate the instruction cache lines in case it was code.
+ */
+static int cortex_r_write_memory_mpu_off(struct target *target,
+	target_addr_t address, uint32_t size, uint32_t count,
+	const uint8_t *buffer)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	const uint32_t sctlr = cortex_a->cp15_control_reg_curr;
+	const uint32_t length = size * count;
+	uint32_t dscr = DSCR_INSTR_COMP;
+	int retval, restore;
+
+	LOG_TARGET_DEBUG(target, "retrying the write at " TARGET_ADDR_FMT
+		" with the MPU off", address);
+
+	retval = armv7a_cache_flush_virt(target, address, length);
+	if (retval != ERROR_OK)
+		return retval;
+	retval = armv7a->arm.mcr(target, 15, 0, 0, 1, 0, sctlr & ~0x1U);
+	if (retval == ERROR_OK) {
+		cortex_a->cp15_control_reg_curr = sctlr & ~0x1U;
+		retval = cortex_a_exec_opcode(target, ARMV4_5_MCR(15, 0, 0, 7,
+			5, 4), &dscr);
+	}
+	if (retval == ERROR_OK) {
+		retval = cortex_a_write_cpu_memory(target, address, size, count,
+			buffer, NULL);
+		/* Finish maintenance before a failed SCTLR restore can leave
+		 * the memory attributes unknown. Cortex-R uses the same
+		 * addresses with the MPU on or off, and the cache enables have
+		 * not changed. */
+		if (!cortex_a->debug_write_uncertain) {
+			int flush = armv7a_cache_flush_virt(target, address,
+				length);
+			int ic = armv7a->armv7a_mmu.armv7a_cache.i_cache_enabled
+				?
+				armv7a_l1_i_cache_inval_virt(target, address,
+					length) : ERROR_OK;
+			if (retval == ERROR_OK)
+				retval = flush != ERROR_OK ? flush : ic;
+		}
+	}
+
+	restore = armv7a->arm.mcr(target, 15, 0, 0, 1, 0, sctlr);
+	if (restore == ERROR_OK)
+		restore = cortex_a_exec_opcode(target, ARMV4_5_MCR(15, 0, 0, 7,
+			5, 4), &dscr);
+	if (restore != ERROR_OK) {
+		cortex_a->debug_write_uncertain = true;
+		LOG_TARGET_ERROR(target, "could not confirm MPU restoration");
+		return restore;
+	}
+	cortex_a->cp15_control_reg_curr = sctlr;
+	return retval;
+}
+
+/* Retry only a single breakpoint store with a confirmed MPU permission
+ * fault. */
+static int cortex_a_write_cpu_memory_any(struct target *target,
+	target_addr_t address, uint32_t size, uint32_t count,
+	const uint8_t *buffer)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	bool retry = armv7a->is_armv7r && cortex_a->breakpoint_store &&
+		(cortex_a->cp15_control_reg_curr & 0x1U) && count == 1 &&
+		(size == 2 || size == 4) && !(address & (size - 1));
+	if (cortex_a->debug_write_uncertain)
+		return ERROR_FAIL;
+	bool permission_fault;
+	int rc = cortex_a_write_cpu_memory(target, address, size, count, buffer,
+					retry ? &permission_fault : NULL);
+	if (rc != ERROR_OK && retry && permission_fault &&
+		!cortex_a->debug_write_uncertain)
+		rc = cortex_r_write_memory_mpu_off(target, address, size, count,
+			buffer);
+	return rc;
+}
+
 static int cortex_a_write_phys_memory(struct target *target,
 	target_addr_t address, uint32_t size,
 	uint32_t count, const uint8_t *buffer)
@@ -3143,7 +3336,8 @@ static int cortex_a_write_phys_memory(struct target *target,
 
 	/* write memory through the CPU */
 	cortex_a_prep_memaccess(target, 1);
-	retval = cortex_a_write_cpu_memory(target, address, size, count, buffer);
+	retval = cortex_a_write_cpu_memory_any(target, address, size, count,
+		buffer);
 	cortex_a_post_memaccess(target, 1);
 
 	return retval;
@@ -3158,11 +3352,13 @@ static int cortex_a_write_memory(struct target *target, target_addr_t address,
 	LOG_DEBUG("Writing memory at address " TARGET_ADDR_FMT "; size %" PRIu32 "; count %" PRIu32,
 		address, size, count);
 
-	/* memory writes bypass the caches, must flush before writing */
-	armv7a_cache_auto_flush_on_write(target, address, size * count);
+	/* The breakpoint wrapper already checked its cache maintenance. */
+	if (!target_to_cortex_a(target)->breakpoint_store)
+		armv7a_cache_auto_flush_on_write(target, address, size * count);
 
 	cortex_a_prep_memaccess(target, 0);
-	retval = cortex_a_write_cpu_memory(target, address, size, count, buffer);
+	retval = cortex_a_write_cpu_memory_any(target, address, size, count,
+		buffer);
 	cortex_a_post_memaccess(target, 0);
 	return retval;
 }

@@ -278,114 +278,92 @@ int hybrid_breakpoint_add(struct target *target,
 		return hybrid_breakpoint_add_internal(target, address, asid, length, type);
 }
 
-/* free up a breakpoint */
-static void breakpoint_free(struct target *target, struct breakpoint *breakpoint_to_remove)
+static int breakpoint_remove_entry(struct target *target, struct breakpoint
+	**link)
 {
-	struct breakpoint *breakpoint = target->breakpoints;
-	struct breakpoint **breakpoint_p = &target->breakpoints;
-	int retval;
-
-	while (breakpoint) {
-		if (breakpoint == breakpoint_to_remove)
-			break;
-		breakpoint_p = &breakpoint->next;
-		breakpoint = breakpoint->next;
+	struct breakpoint *bp = *link;
+	int rc = target_remove_breakpoint(target, bp);
+	if (rc != ERROR_OK) {
+		LOG_TARGET_ERROR(target, "could not remove breakpoint at "
+			TARGET_ADDR_FMT "; retained for retry",
+				bp->address);
+		return rc;
 	}
 
-	if (!breakpoint)
-		return;
-
-	retval = target_remove_breakpoint(target, breakpoint);
-
-	LOG_DEBUG("free BPID: %" PRIu32 " --> %d", breakpoint->unique_id, retval);
-	(*breakpoint_p) = breakpoint->next;
-	free(breakpoint->orig_instr);
-	free(breakpoint);
+	LOG_DEBUG("free BPID: %" PRIu32, bp->unique_id);
+	*link = bp->next;
+	free(bp->orig_instr);
+	free(bp);
+	return ERROR_OK;
 }
 
-static int breakpoint_remove_internal(struct target *target, target_addr_t address)
+static int breakpoint_remove_internal(struct target *target, target_addr_t
+	address, bool *found)
 {
-	struct breakpoint *breakpoint = target->breakpoints;
-
-	while (breakpoint) {
-		if ((breakpoint->address == address) ||
-		    (breakpoint->address == 0 && breakpoint->asid == address))
-			break;
-		breakpoint = breakpoint->next;
-	}
-
-	if (breakpoint) {
-		breakpoint_free(target, breakpoint);
-		return 1;
-	} else {
-		if (!target->smp)
-			LOG_ERROR("no breakpoint at address " TARGET_ADDR_FMT " found", address);
-		return 0;
-	}
-}
-
-static void breakpoint_remove_all_internal(struct target *target)
-{
-	struct breakpoint *breakpoint = target->breakpoints;
-
-	while (breakpoint) {
-		struct breakpoint *tmp = breakpoint;
-		breakpoint = breakpoint->next;
-		breakpoint_free(target, tmp);
-	}
-}
-
-void breakpoint_remove(struct target *target, target_addr_t address)
-{
-	if (target->smp) {
-		unsigned int num_breakpoints = 0;
-		struct target_list *head;
-
-		foreach_smp_target(head, target->smp_targets) {
-			struct target *curr = head->target;
-			num_breakpoints += breakpoint_remove_internal(curr, address);
+	for (struct breakpoint **link = &target->breakpoints; *link; link =
+		&(*link)->next) {
+		struct breakpoint *bp = *link;
+		if (bp->address == address || (bp->address == 0 && bp->asid ==
+			address)) {
+			*found = true;
+			return breakpoint_remove_entry(target, link);
 		}
-		if (!num_breakpoints)
-			LOG_ERROR("no breakpoint at address " TARGET_ADDR_FMT " found", address);
-	} else {
-		breakpoint_remove_internal(target, address);
 	}
+	return ERROR_OK;
 }
 
-void breakpoint_remove_all(struct target *target)
+static int breakpoint_remove_all_internal(struct target *target)
 {
+	int result = ERROR_OK;
+	struct breakpoint **link = &target->breakpoints;
+	while (*link) {
+		int rc = breakpoint_remove_entry(target, link);
+		if (rc != ERROR_OK) {
+			/* Skip the retained entry so a failed disable does
+			 * not stall bulk removal. */
+			if (result == ERROR_OK)
+				result = rc;
+			link = &(*link)->next;
+		}
+	}
+	return result;
+}
+
+int breakpoint_remove(struct target *target, target_addr_t address)
+{
+	bool found = false;
+	int result = ERROR_OK;
 	if (target->smp) {
 		struct target_list *head;
-
 		foreach_smp_target(head, target->smp_targets) {
-			struct target *curr = head->target;
-			breakpoint_remove_all_internal(curr);
+			int rc = breakpoint_remove_internal(head->target,
+				address, &found);
+			if (result == ERROR_OK)
+				result = rc;
 		}
 	} else {
-		breakpoint_remove_all_internal(target);
+		result = breakpoint_remove_internal(target, address, &found);
 	}
+	if (!found)
+		LOG_ERROR("no breakpoint at address " TARGET_ADDR_FMT " found",
+			address);
+	return result;
 }
 
-static void breakpoint_clear_target_internal(struct target *target)
+int breakpoint_clear_target(struct target *target)
 {
-	LOG_DEBUG("Delete all breakpoints for target: %s",
-		target_name(target));
-	while (target->breakpoints)
-		breakpoint_free(target, target->breakpoints);
-}
+	LOG_TARGET_DEBUG(target, "clearing breakpoints");
+	if (!target->smp)
+		return breakpoint_remove_all_internal(target);
 
-void breakpoint_clear_target(struct target *target)
-{
-	if (target->smp) {
-		struct target_list *head;
-
-		foreach_smp_target(head, target->smp_targets) {
-			struct target *curr = head->target;
-			breakpoint_clear_target_internal(curr);
-		}
-	} else {
-		breakpoint_clear_target_internal(target);
+	int result = ERROR_OK;
+	struct target_list *head;
+	foreach_smp_target(head, target->smp_targets) {
+		int rc = breakpoint_remove_all_internal(head->target);
+		if (result == ERROR_OK)
+			result = rc;
 	}
+	return result;
 }
 
 struct breakpoint *breakpoint_find(struct target *target, target_addr_t address)

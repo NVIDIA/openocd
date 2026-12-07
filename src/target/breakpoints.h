@@ -48,15 +48,17 @@ struct watchpoint {
 	int unique_id;
 };
 
-void breakpoint_clear_target(struct target *target);
+/* Clear the target or SMP group. Retain failed entries and return first
+ * error. */
+int breakpoint_clear_target(struct target *target);
 int breakpoint_add(struct target *target,
 		target_addr_t address, uint32_t length, enum breakpoint_type type);
 int context_breakpoint_add(struct target *target,
 		uint32_t asid, uint32_t length, enum breakpoint_type type);
 int hybrid_breakpoint_add(struct target *target,
 		target_addr_t address, uint32_t asid, uint32_t length, enum breakpoint_type type);
-void breakpoint_remove(struct target *target, target_addr_t address);
-void breakpoint_remove_all(struct target *target);
+/* A failed removal retains the breakpoint for a later retry. */
+int breakpoint_remove(struct target *target, target_addr_t address);
 
 struct breakpoint *breakpoint_find(struct target *target, target_addr_t address);
 

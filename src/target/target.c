@@ -915,8 +915,13 @@ static int target_set_ignore(struct target *target, bool on) {
 		/* Clear all the target breakpoints but make sure to not clear all targets
 		 * in an SMP block at the same time */
 		target->smp = 0;
-		breakpoint_remove_all(target);
+		int rc = breakpoint_clear_target(target);
 		target->smp = target_smp_val;
+		if (rc != ERROR_OK)
+			LOG_TARGET_WARNING(target,
+				"disabling target with breakpoints retained "
+					"(rc=%d)",
+				rc);
 		if (target_was_examined (target) && target->type->disable)
 			retval = target->type->disable(target);
 		/* Clear examined state */
@@ -4329,16 +4334,12 @@ COMMAND_HANDLER(handle_rbp_command)
 
 	struct target *target = get_current_target(CMD_CTX);
 
-	if (!strcmp(CMD_ARGV[0], "all")) {
-		breakpoint_remove_all(target);
-	} else {
-		target_addr_t addr;
-		COMMAND_PARSE_ADDRESS(CMD_ARGV[0], addr);
+	if (!strcmp(CMD_ARGV[0], "all"))
+		return breakpoint_clear_target(target);
 
-		breakpoint_remove(target, addr);
-	}
-
-	return ERROR_OK;
+	target_addr_t addr;
+	COMMAND_PARSE_ADDRESS(CMD_ARGV[0], addr);
+	return breakpoint_remove(target, addr);
 }
 
 COMMAND_HANDLER(handle_wp_command)

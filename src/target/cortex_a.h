@@ -117,6 +117,12 @@ struct cortex_a_common {
 
 	/* The check found no FPU at all. */
 	bool vfp_absent;
+
+	/* A faulting memory write is about to be retried, so report the fault
+	 * as a debug message rather than an error. */
+	bool quiet_data_abort;
+	bool breakpoint_store;
+	bool debug_write_uncertain;
 };
 
 static inline struct cortex_a_common *

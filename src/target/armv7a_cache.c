@@ -385,10 +385,15 @@ done:
 int armv7a_cache_flush_virt(struct target *target, uint32_t virt,
 				uint32_t size)
 {
-	armv7a_l1_d_cache_flush_virt(target, virt, size);
-	armv7a_l2x_cache_flush_virt(target, virt, size);
-
-	return ERROR_OK;
+	struct armv7a_cache_common *cache = &target_to_armv7a(
+		target)->armv7a_mmu.armv7a_cache;
+	if (target->state != TARGET_HALTED)
+		return ERROR_TARGET_NOT_HALTED;
+	int l1 = cache->d_u_cache_enabled ? armv7a_l1_d_cache_flush_virt(target,
+		virt, size) : ERROR_OK;
+	int l2 = cache->outer_cache ? armv7a_l2x_cache_flush_virt(target, virt,
+		size) : ERROR_OK;
+	return l1 == ERROR_OK ? l2 : l1;
 }
 
 /*
