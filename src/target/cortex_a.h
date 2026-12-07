@@ -74,6 +74,7 @@ struct cortex_a_common {
 
 	/* Context information */
 	uint32_t cpudbg_dscr;
+	bool debug_access_restore_pending;
 
 	/* Saved cp15 registers */
 	uint32_t cp15_control_reg;

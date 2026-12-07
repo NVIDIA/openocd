@@ -64,6 +64,9 @@ struct cortex_a_private_config {
 };
 
 static int cortex_a_poll(struct target *target);
+static int cortex_a_bpwp_enable(struct arm_dpm *dpm, unsigned index_t,
+	uint32_t addr, uint32_t control);
+static int cortex_a_bpwp_disable(struct arm_dpm *dpm, unsigned index_t);
 static int cortex_a_debug_entry(struct target *target);
 static int cortex_a_restore_context(struct target *target, bool bpwp);
 static int cortex_a_set_breakpoint(struct target *target,
@@ -213,11 +216,14 @@ static int cortex_a_mmu_modify(struct target *target, int enable)
 /*
  * Cortex-A Basic debug access, very low level assumes state is saved
  */
-static int cortex_a_init_debug_access(struct target *target)
+static int cortex_a_configure_debug_access(struct target *target)
 {
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
 	struct armv7a_common *armv7a = target_to_armv7a(target);
 	uint32_t dscr;
 	int retval;
+
+	cortex_a->debug_access_restore_pending = true;
 
 	/* lock memory-mapped access to debug registers to prevent
 	 * software interference */
@@ -256,7 +262,63 @@ static int cortex_a_init_debug_access(struct target *target)
 	if (retval != ERROR_OK)
 		return retval;
 
-	/* Since this is likely called from init or reset, update target state information*/
+	/*
+	 * Reset and re-examination must not silently lose configured resources.
+	 * A used pair with zero control is reserved after a failed clear; it is
+	 * disabled here and returned to the available count once that write
+	 * succeeds.
+	 */
+	for (int i = 0; i < cortex_a->brp_num; i++) {
+		struct cortex_a_brp *brp = &cortex_a->brp_list[i];
+		if (!brp->used)
+			continue;
+		if (brp->control == 0) {
+			retval = cortex_a_bpwp_disable(&armv7a->dpm, brp->brpn);
+			if (retval != ERROR_OK)
+				return retval;
+			brp->used = false;
+			cortex_a->brp_num_available++;
+			continue;
+		}
+		retval = cortex_a_bpwp_enable(&armv7a->dpm, brp->brpn,
+				brp->value, brp->control);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+	for (int i = 0; i < cortex_a->wrp_num; i++) {
+		struct cortex_a_wrp *wrp = &cortex_a->wrp_list[i];
+		if (!wrp->used)
+			continue;
+		if (wrp->control == 0) {
+			retval = cortex_a_bpwp_disable(&armv7a->dpm, 16 + wrp->wrpn);
+			if (retval != ERROR_OK)
+				return retval;
+			wrp->used = false;
+			cortex_a->wrp_num_available++;
+			continue;
+		}
+		retval = cortex_a_bpwp_enable(&armv7a->dpm, 16 + wrp->wrpn,
+				wrp->value, wrp->control);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	if (target->semihosting && target->semihosting->is_active) {
+		retval = armv7a->arm.setup_semihosting(target, 1);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	cortex_a->debug_access_restore_pending = false;
+	return ERROR_OK;
+}
+
+static int cortex_a_init_debug_access(struct target *target)
+{
+	int retval = cortex_a_configure_debug_access(target);
+	if (retval != ERROR_OK)
+		return retval;
+
 	return cortex_a_poll(target);
 }
 
@@ -726,10 +788,72 @@ static int cortex_a_poll(struct target *target)
 		target_call_event_callbacks(target, TARGET_EVENT_HALTED);
 		return retval;
 	}
-	retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
-			armv7a->debug_base + CPUDBG_DSCR, &dscr);
-	if (retval != ERROR_OK)
-		return retval;
+	if (target->semihosting && target->semihosting->is_active) {
+		uint32_t prsr;
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_PRSR, &prsr);
+		if (retval != ERROR_OK)
+			return retval;
+
+		if (prsr & PRSR_RESET_STATUS) {
+			if (armv7a->arm.core_cache)
+				register_cache_invalidate(armv7a->arm.core_cache);
+			armv7a->armv7a_mmu.cached = 0;
+			target->state = TARGET_RESET;
+			return ERROR_OK;
+		}
+		if (!(prsr & PRSR_POWERUP_STATUS)) {
+			/* Match examination: a powered-down core has no known state. */
+			if (armv7a->arm.core_cache)
+				register_cache_invalidate(armv7a->arm.core_cache);
+			armv7a->armv7a_mmu.cached = 0;
+			target->state = TARGET_UNKNOWN;
+			return ERROR_TARGET_INIT_FAILED;
+		}
+
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DSCR, &dscr);
+		if (retval != ERROR_OK)
+			return retval;
+		uint32_t vcr;
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_VCR, &vcr);
+		if (retval != ERROR_OK)
+			return retval;
+
+		uint32_t mask = armv7a_semihosting_vcr_mask(target);
+		bool reset_seen = (prsr & PRSR_STICKY_RESET_STATUS) ||
+				prev_target_state == TARGET_RESET;
+		bool controls_lost = (vcr & mask) != mask || !(dscr & DSCR_HALT_DBG_MODE);
+		if (reset_seen || controls_lost || cortex_a->debug_access_restore_pending) {
+			LOG_DEBUG("%s: restoring debug access (reset=%d, controls lost=%d)",
+					target_name(target), reset_seen, controls_lost);
+			/* A cleared VCR alone does not invalidate a saved halted context. */
+			if (reset_seen || prev_target_state != TARGET_HALTED ||
+					DSCR_RUN_MODE(dscr) != (DSCR_CORE_HALTED | DSCR_CORE_RESTARTED)) {
+				if (armv7a->arm.core_cache)
+					register_cache_invalidate(armv7a->arm.core_cache);
+				armv7a->armv7a_mmu.cached = 0;
+			}
+			if (reset_seen) {
+				target->state = TARGET_RESET;
+				prev_target_state = TARGET_RESET;
+			}
+			retval = cortex_a_configure_debug_access(target);
+			if (retval != ERROR_OK)
+				return retval;
+			/* Restoring a breakpoint may have halted a previously running core. */
+			retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+					armv7a->debug_base + CPUDBG_DSCR, &dscr);
+			if (retval != ERROR_OK)
+				return retval;
+		}
+	} else {
+		retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
+				armv7a->debug_base + CPUDBG_DSCR, &dscr);
+		if (retval != ERROR_OK)
+			return retval;
+	}
 	cortex_a->cpudbg_dscr = dscr;
 
 	if (DSCR_RUN_MODE(dscr) == (DSCR_CORE_HALTED | DSCR_CORE_RESTARTED)) {
@@ -1461,8 +1585,11 @@ static int cortex_a_restore_context(struct target *target, bool bpwp)
  * Gives back a comparator whose programming failed part of the way, so the
  * pair can be handed out again. BCR is cleared first so that a pair written
  * as far as its value register cannot match. If that write fails too, the
- * pair may still be armed, so it stays marked used rather than be handed to
- * a breakpoint that would share it.
+ * pair may still be armed, so it stays reserved rather than be handed to a
+ * breakpoint that would share it. Its recorded control is zeroed, so
+ * debug-access restoration disables it instead of re-arming it, and it is
+ * taken out of the available count until that restoration hands it back.
+ * Callers are failed set paths, which have not yet claimed the pair.
  */
 static void cortex_a_release_brp(struct target *target, int brp_i)
 {
@@ -1470,16 +1597,37 @@ static void cortex_a_release_brp(struct target *target, int brp_i)
 	struct armv7a_common *armv7a = &cortex_a->armv7a_common;
 	struct cortex_a_brp *brp = &cortex_a->brp_list[brp_i];
 
+	brp->value = 0;
+	brp->control = 0;
 	if (cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
 			+ CPUDBG_BCR_BASE + 4 * brp->brpn, 0) != ERROR_OK) {
 		LOG_TARGET_WARNING(target, "breakpoint register pair %d could not be "
 			"cleared and stays reserved", brp_i);
+		cortex_a->brp_num_available--;
 		return;
 	}
 
 	brp->used = false;
-	brp->value = 0;
-	brp->control = 0;
+}
+
+/* The watchpoint counterpart of cortex_a_release_brp(). */
+static void cortex_a_release_wrp(struct target *target, int wrp_i)
+{
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
+	struct armv7a_common *armv7a = &cortex_a->armv7a_common;
+	struct cortex_a_wrp *wrp = &cortex_a->wrp_list[wrp_i];
+
+	wrp->value = 0;
+	wrp->control = 0;
+	if (cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+			+ CPUDBG_WCR_BASE + 4 * wrp->wrpn, 0) != ERROR_OK) {
+		LOG_TARGET_WARNING(target, "watchpoint register pair %d could not be "
+			"cleared and stays reserved", wrp_i);
+		cortex_a->wrp_num_available--;
+		return;
+	}
+
+	wrp->used = false;
 }
 
 static int cortex_a_set_breakpoint(struct target *target,
@@ -1949,7 +2097,7 @@ static int cortex_a_set_watchpoint(struct target *target, struct watchpoint *wat
 	}
 
 	/* check available context WRPs */
-	while (wrp_list[wrp_i].used && (wrp_i < cortex_a->wrp_num))
+	while ((wrp_i < cortex_a->wrp_num) && wrp_list[wrp_i].used)
 		wrp_i++;
 
 	if (wrp_i >= cortex_a->wrp_num) {
@@ -2008,14 +2156,15 @@ static int cortex_a_set_watchpoint(struct target *target, struct watchpoint *wat
 	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
 			+ CPUDBG_WVR_BASE + 4 * wrp_list[wrp_i].wrpn,
 			wrp_list[wrp_i].value);
-	if (retval != ERROR_OK)
+	if (retval == ERROR_OK)
+		retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
+				+ CPUDBG_WCR_BASE + 4 * wrp_list[wrp_i].wrpn,
+				wrp_list[wrp_i].control);
+	if (retval != ERROR_OK) {
+		cortex_a_release_wrp(target, wrp_i);
+		watchpoint->is_set = false;
 		return retval;
-
-	retval = cortex_a_dap_write_memap_register_u32(target, armv7a->debug_base
-			+ CPUDBG_WCR_BASE + 4 * wrp_list[wrp_i].wrpn,
-			wrp_list[wrp_i].control);
-	if (retval != ERROR_OK)
-		return retval;
+	}
 
 	LOG_DEBUG("wp %i control 0x%0" PRIx32 " value 0x%0" PRIx32, wrp_i,
 			wrp_list[wrp_i].control,
@@ -3281,8 +3430,15 @@ static int cortex_a_examine_first(struct target *target)
 		return ERROR_TARGET_INIT_FAILED;
 	}
 
-	if (dbg_osreg & PRSR_STICKY_RESET_STATUS)
+	if (dbg_osreg & (PRSR_RESET_STATUS | PRSR_STICKY_RESET_STATUS)) {
 		LOG_DEBUG("target->coreid %" PRId32 " was reset!", target->coreid);
+		if (armv7a->arm.core_cache)
+			register_cache_invalidate(armv7a->arm.core_cache);
+		armv7a->armv7a_mmu.cached = 0;
+		target->state = TARGET_RESET;
+		if (dbg_osreg & PRSR_RESET_STATUS)
+			return ERROR_WAIT;
+	}
 
 	/* Read DBGOSLSR and check if OSLK is implemented */
 	retval = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
@@ -3334,43 +3490,50 @@ static int cortex_a_examine_first(struct target *target)
 		armv7a->arm.core_type = ARM_CORE_TYPE_VIRT_EXT;
 	}
 
-	/* Avoid recreating the registers cache */
-	if (!target_was_examined(target)) {
+	/* Re-examination clears examined, but existing GDB cache identities survive. */
+	if (!armv7a->arm.core_cache) {
 		retval = cortex_a_dpm_setup(cortex_a, didr);
 		if (retval != ERROR_OK)
 			return retval;
 	}
 
-	/* Setup Breakpoint Register Pairs */
-	cortex_a->brp_num = ((didr >> 24) & 0x0F) + 1;
-	cortex_a->brp_num_context = ((didr >> 20) & 0x0F) + 1;
-	cortex_a->brp_num_available = cortex_a->brp_num;
-	free(cortex_a->brp_list);
-	cortex_a->brp_list = calloc(cortex_a->brp_num, sizeof(struct cortex_a_brp));
-/*	cortex_a->brb_enabled = ????; */
-	for (i = 0; i < cortex_a->brp_num; i++) {
-		cortex_a->brp_list[i].used = false;
-		if (i < (cortex_a->brp_num-cortex_a->brp_num_context))
-			cortex_a->brp_list[i].type = BRP_NORMAL;
-		else
-			cortex_a->brp_list[i].type = BRP_CONTEXT;
-		cortex_a->brp_list[i].value = 0;
-		cortex_a->brp_list[i].control = 0;
-		cortex_a->brp_list[i].brpn = i;
+	/* Keep configured pairs across reset or reconnect to the same core. */
+	int brp_num = ((didr >> 24) & 0x0F) + 1;
+	int brp_num_context = ((didr >> 20) & 0x0F) + 1;
+	if (cortex_a->brp_list && (cortex_a->brp_num != brp_num ||
+			cortex_a->brp_num_context != brp_num_context)) {
+		LOG_ERROR("%s: breakpoint geometry changed during examination", target_name(target));
+		return ERROR_TARGET_INIT_FAILED;
+	}
+	cortex_a->brp_num = brp_num;
+	cortex_a->brp_num_context = brp_num_context;
+	if (!cortex_a->brp_list) {
+		cortex_a->brp_list = calloc(brp_num, sizeof(struct cortex_a_brp));
+		if (!cortex_a->brp_list)
+			return ERROR_FAIL;
+		cortex_a->brp_num_available = brp_num;
+		for (i = 0; i < brp_num; i++) {
+			cortex_a->brp_list[i].type = i < brp_num - brp_num_context ?
+					BRP_NORMAL : BRP_CONTEXT;
+			cortex_a->brp_list[i].brpn = i;
+		}
 	}
 
 	LOG_DEBUG("Configured %i hw breakpoints", cortex_a->brp_num);
 
-	/* Setup Watchpoint Register Pairs */
-	cortex_a->wrp_num = ((didr >> 28) & 0x0F) + 1;
-	cortex_a->wrp_num_available = cortex_a->wrp_num;
-	free(cortex_a->wrp_list);
-	cortex_a->wrp_list = calloc(cortex_a->wrp_num, sizeof(struct cortex_a_wrp));
-	for (i = 0; i < cortex_a->wrp_num; i++) {
-		cortex_a->wrp_list[i].used = false;
-		cortex_a->wrp_list[i].value = 0;
-		cortex_a->wrp_list[i].control = 0;
-		cortex_a->wrp_list[i].wrpn = i;
+	int wrp_num = ((didr >> 28) & 0x0F) + 1;
+	if (cortex_a->wrp_list && cortex_a->wrp_num != wrp_num) {
+		LOG_ERROR("%s: watchpoint geometry changed during examination", target_name(target));
+		return ERROR_TARGET_INIT_FAILED;
+	}
+	cortex_a->wrp_num = wrp_num;
+	if (!cortex_a->wrp_list) {
+		cortex_a->wrp_list = calloc(wrp_num, sizeof(struct cortex_a_wrp));
+		if (!cortex_a->wrp_list)
+			return ERROR_FAIL;
+		cortex_a->wrp_num_available = wrp_num;
+		for (i = 0; i < wrp_num; i++)
+			cortex_a->wrp_list[i].wrpn = i;
 	}
 
 	LOG_DEBUG("Configured %i hw watchpoints", cortex_a->wrp_num);

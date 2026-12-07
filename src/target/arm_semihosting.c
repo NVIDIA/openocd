@@ -78,9 +78,9 @@ static int arm_semihosting_resume(struct target *target, int *retval)
  * Only the vector catch is answered this way. A breakpoint the user put on the
  * SVC vector reports DBG_REASON_BREAKPOINT and stays theirs.
  */
-static int arm_semihosting_pass_through(struct target *target, int *retval)
+static int arm_semihosting_pass_through(struct target *target, int *retval, bool at_svc)
 {
-	if (target->debug_reason != DBG_REASON_EXC_CATCH)
+	if (!at_svc || target->debug_reason != DBG_REASON_EXC_CATCH)
 		return 0;
 
 	LOG_DEBUG("semihosting: SVC was not a semihosting call, resuming");
@@ -289,10 +289,10 @@ int arm_semihosting(struct target *target, int *retval)
 			insn = target_buffer_get_u16(target, insn_buf);
 
 			if (insn != expect_thumb)
-				return arm_semihosting_pass_through(target, retval);
+				return arm_semihosting_pass_through(target, retval, at_svc);
 		} else if (spsr & (1 << 24)) {
 			/* was in Jazelle mode */
-			return arm_semihosting_pass_through(target, retval);
+			return arm_semihosting_pass_through(target, retval, at_svc);
 		} else {
 			/* was in ARM mode */
 			uint8_t insn_buf[4];
@@ -304,7 +304,7 @@ int arm_semihosting(struct target *target, int *retval)
 			insn = target_buffer_get_u32(target, insn_buf);
 
 			if (insn != expect_arm)
-				return arm_semihosting_pass_through(target, retval);
+				return arm_semihosting_pass_through(target, retval, at_svc);
 		}
 	} else if (is_armv7m(target_to_armv7m(target))) {
 		uint16_t insn;

@@ -184,6 +184,7 @@ static inline bool is_armv7a(struct armv7a_common *armv7a)
 /* Masks for Multiprocessor Affinity Register */
 #define MPIDR_MP_EXT		(1UL << 31)
 
+uint32_t armv7a_semihosting_vcr_mask(struct target *target);
 int armv7a_arch_state(struct target *target);
 int armv7a_identify_cache(struct target *target);
 int armv7a_init_arch_info(struct target *target, struct armv7a_common *armv7a);

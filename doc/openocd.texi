@@ -9553,8 +9553,28 @@ Semihosting allows for code executing on an ARM target to use the
 I/O facilities on the host computer i.e. the system where OpenOCD
 is running. The target application must be linked against a library
 implementing the ARM semihosting convention that forwards operation
-requests by using a special SVC instruction that is trapped at the
-Supervisor Call vector by OpenOCD.
+requests using a semihosting trap instruction. On Cortex-A/R targets,
+OpenOCD can catch the SVC or Undefined Instruction vector, selected with
+@command{arm semihosting_trap}.
+
+An enabled Cortex-A/R configuration is re-applied during debug initialization
+and re-examination. Polling also restores lost vector-catch or halting-debug
+controls, including when reset status was not observed. Existing vector
+catches not owned by semihosting are preserved. This recovery does not
+hold firmware at reset: a trap executed before debug access is restored cannot
+be recovered by re-arming the vector catch. Applications that require the first
+trap to be serviced must arrange a boot-time wait or a reliable reset catch.
+@end deffn
+
+@deffn {Command} {arm semihosting_trap} [@option{svc}|@option{undef}|@option{both}]
+Display or select the trap vector for ARM semihosting. The default is
+@option{svc}. Cortex-A/R targets also support @option{undef} for the ARM HLT
+and Thumb semihosting encodings, or @option{both}.
+
+Changing the selection while semihosting is enabled updates the vector catch
+without removing pre-existing catches. A caught SVC that is not a semihosting
+call is passed to the application handler. An unrecognized Undefined
+Instruction exception remains halted for debugger inspection.
 @end deffn
 
 @deffn {Command} {arm semihosting_redirect} (@option{disable} | @option{tcp} <port> [@option{debug}|@option{stdio}|@option{all}])

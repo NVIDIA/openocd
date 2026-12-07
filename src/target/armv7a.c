@@ -4,6 +4,8 @@
  *    Copyright (C) 2009 by David Brownell                                 *
  *                                                                         *
  *    Copyright (C) ST-Ericsson SA 2011 michel.jaouen@stericsson.com       *
+ *                                                                         *
+ *    Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES                   *
  ***************************************************************************/
 
 #ifdef HAVE_CONFIG_H
@@ -484,13 +486,12 @@ done:
 
 }
 
-static int armv7a_setup_semihosting(struct target *target, int enable)
+uint32_t armv7a_semihosting_vcr_mask(struct target *target)
 {
-	struct armv7a_common *armv7a = target_to_armv7a(target);
-	uint32_t vcr, mask, others;
-	int ret;
+	struct arm *arm = &target_to_armv7a(target)->arm;
+	uint32_t mask;
 
-	switch (armv7a->arm.semihosting_trap) {
+	switch (arm->semihosting_trap) {
 	case ARM_SEMIHOSTING_TRAP_UNDEF:
 		mask = DBG_VCR_UNDEF_MASK;
 		break;
@@ -502,6 +503,21 @@ static int armv7a_setup_semihosting(struct target *target, int enable)
 		mask = DBG_VCR_SVC_MASK;
 		break;
 	}
+
+	/* Non-secure catches are RAZ/WI on cores without security extensions. */
+	if (arm->core_type != ARM_CORE_TYPE_SEC_EXT &&
+			arm->core_type != ARM_CORE_TYPE_VIRT_EXT)
+		mask &= 0xff;
+
+	return mask;
+}
+
+static int armv7a_setup_semihosting(struct target *target, int enable)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	uint32_t mask = armv7a_semihosting_vcr_mask(target);
+	uint32_t vcr, others;
+	int ret;
 
 	ret = mem_ap_read_atomic_u32(armv7a->arm.debug_ap,
 					 armv7a->debug_base + CPUDBG_VCR,
